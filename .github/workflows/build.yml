@@ -70,10 +70,22 @@ jobs:
           cargo test --release 2>&1 | Tee-Object -FilePath logs/unit.txt
           if ($LASTEXITCODE -ne 0) { throw "단위 시험 실패" }
 
+      - name: 한국어 글자 판독 기능 설치 (시험용)
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          $n = "Language.OCR~~~ko-KR~0.0.1.0"
+          $c = Get-WindowsCapability -Online -Name $n
+          if ($c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $n | Out-Null }
+          Get-WindowsCapability -Online | Where-Object Name -like 'Language.OCR*' | Format-Table Name, State | Out-String | Tee-Object -FilePath logs/ocr-capability.txt
+
       - name: 자동 시험 (배포용 실행 파일)
         shell: pwsh
+        timeout-minutes: 20
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          if ((Get-WindowsCapability -Online -Name "Language.OCR~~~ko-KR~0.0.1.0").State -eq 'Installed') { $env:FF_REQUIRE_OCR = "1" }
           $dir = Join-Path $env:RUNNER_TEMP "ff 시험"
           python tools/ci_samples.py $dir 2>&1 | Tee-Object -FilePath logs/samples.txt
           $p = Start-Process dist/FeatherFind.exe -ArgumentList "--selftest", "`"$dir`"" -PassThru -Wait -RedirectStandardOutput logs/selftest.txt -RedirectStandardError logs/selftest-err.txt

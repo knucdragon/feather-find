@@ -10,7 +10,7 @@ use std::time::Duration;
 pub struct Worker {
     child: Child,
     stdin: ChildStdin,
-    rx: crossbeam_channel::Receiver<Result<String, String>>,
+    rx: crossbeam_channel::Receiver<(u8, String)>,
     #[cfg(windows)]
     _job: Option<crate::platform::Job>,
 }
@@ -44,8 +44,7 @@ impl Worker {
                 break;
             }
             let s = String::from_utf8(body).unwrap_or_default();
-            let msg = if head[0] == b'O' { Ok(s) } else { Err(s) };
-            if tx.send(msg).is_err() {
+            if tx.send((head[0], s)).is_err() {
                 break;
             }
         })?;
@@ -58,14 +57,18 @@ impl Worker {
         })
     }
 
-    /// 글자 뽑기. 시간이 넘으면 Err 와 함께 작업 프로세스를 끝냄(다음에 새로 띄움)
-    pub fn extract(&mut self, path: &str, timeout: Duration) -> Result<String, WorkerError> {
-        if writeln!(self.stdin, "{path}").and_then(|_| self.stdin.flush()).is_err() {
+    /// 글자 뽑기(`Job::Text`) 또는 판독(`Job::Ocr`). 시간이 넘으면 Err 와 함께 작업 프로세스를 끝냄(다음에 새로 띄움)
+    pub fn run(&mut self, job: Job, path: &str, timeout: Duration) -> Result<Out, WorkerError> {
+        let (kind, budget) = match job {
+            Job::Text => ('T', 0),
+            Job::Ocr => ('O', timeout.as_secs().saturating_sub(15).max(10)),
+        };
+        if writeln!(self.stdin, "{kind}\t{budget}\t{path}").and_then(|_| self.stdin.flush()).is_err() {
             return Err(WorkerError::Dead);
         }
         match self.rx.recv_timeout(timeout) {
-            Ok(Ok(t)) => Ok(t),
-            Ok(Err(e)) => Err(WorkerError::Failed(e)),
+            Ok((b'E', e)) => Err(WorkerError::Failed(e)),
+            Ok((tag, t)) => Ok(Out { kind: OutKind::from(tag), text: t }),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 let _ = self.child.kill();
                 Err(WorkerError::Timeout)
@@ -86,6 +89,54 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// 문서 글자 뽑기 (그림은 깃털 캡처가 남긴 판독 결과만)
+    Text,
+    /// 그림·스캔 쪽 판독
+    Ocr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutKind {
+    /// 문서 글자
+    Doc,
+    /// 문서 글자(없을 수도 있음) + 판독할 그림·스캔 쪽이 있음
+    NeedOcr,
+    /// 판독한 글자
+    Ocr,
+    /// 윈도에 판독 언어가 없어 판독 못 함 (글은 문서 글자만)
+    NoEngine,
+    /// 판독하다 실패 (글은 문서 글자만)
+    OcrFailed,
+}
+
+impl OutKind {
+    fn from(tag: u8) -> OutKind {
+        match tag {
+            b'P' => OutKind::NeedOcr,
+            b'R' => OutKind::Ocr,
+            b'N' => OutKind::NoEngine,
+            b'F' => OutKind::OcrFailed,
+            _ => OutKind::Doc,
+        }
+    }
+    fn tag(self) -> u8 {
+        match self {
+            OutKind::Doc => b'O',
+            OutKind::NeedOcr => b'P',
+            OutKind::Ocr => b'R',
+            OutKind::NoEngine => b'N',
+            OutKind::OcrFailed => b'F',
+        }
+    }
+}
+
+pub struct Out {
+    pub kind: OutKind,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub enum WorkerError {
     /// 문서 문제 (암호·손상 등)
@@ -95,17 +146,24 @@ pub enum WorkerError {
     Dead,
 }
 
-/// `--extract` 로 띄워졌을 때: 한 줄에 경로 하나를 받아 결과를 돌려줌
+/// `--extract` 로 띄워졌을 때: 한 줄에 `종류\t시간\t경로` 하나를 받아 결과를 돌려줌
 pub fn serve() {
     crate::platform::background_process();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
-        let Ok(path) = line else { break };
-        let path = path.trim_end_matches('\r');
-        let r = super::extract::extract(std::path::Path::new(path));
+        let Ok(line) = line else { break };
+        let line = line.trim_end_matches('\r');
+        let mut it = line.splitn(3, '\t');
+        let (kind, budget, path) = match (it.next(), it.next(), it.next()) {
+            (Some(k), Some(b), Some(p)) => (k, b.parse::<u64>().unwrap_or(60), p),
+            // 예전 방식(경로만)
+            _ => ("T", 0, line),
+        };
+        let path = std::path::Path::new(path);
+        let r = if kind == "O" { ocr_job(path, Duration::from_secs(budget)) } else { text_job(path) };
         let (tag, body) = match r {
-            Ok(t) => (b'O', t),
+            Ok(o) => (o.kind.tag(), o.text),
             Err(e) => (b'E', e),
         };
         let mut head = [0u8; 5];
@@ -113,6 +171,60 @@ pub fn serve() {
         head[1..5].copy_from_slice(&(body.len() as u32).to_le_bytes());
         if out.write_all(&head).and_then(|_| out.write_all(body.as_bytes())).and_then(|_| out.flush()).is_err() {
             break;
+        }
+    }
+}
+
+fn ext_of(path: &std::path::Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+fn tidy(t: &str) -> String {
+    super::extract::collapse_ws(t, super::extract::MAX_CHARS)
+}
+
+/// 글자 뽑기: 그림은 깃털 캡처가 남긴 판독 결과가 있으면 그것을, 없으면 '판독 필요'
+fn text_job(path: &std::path::Path) -> Result<Out, String> {
+    use super::ocr;
+    let ext = ext_of(path);
+    if ocr::is_image_ext(&ext) {
+        if let Some(t) = ocr::embedded(path) {
+            return Ok(Out { kind: OutKind::Ocr, text: tidy(&t) });
+        }
+        if let Ok(md) = std::fs::metadata(path) {
+            let mt = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
+            if let Some(t) = ocr::from_shared_index(&path.to_string_lossy(), md.len(), mt) {
+                return Ok(Out { kind: OutKind::Ocr, text: tidy(&t) });
+            }
+        }
+        return Ok(Out { kind: OutKind::NeedOcr, text: String::new() });
+    }
+    if ext == "pdf" {
+        let pages = super::pdf::extract_pages(path)?;
+        let text = tidy(&pages.join("\n"));
+        let kind = if ocr::pdf_is_scanned(&pages) { OutKind::NeedOcr } else { OutKind::Doc };
+        return Ok(Out { kind, text });
+    }
+    super::extract::extract(path).map(|text| Out { kind: OutKind::Doc, text })
+}
+
+/// 판독: 그림 한 장, 또는 스캔 PDF의 글자 없는 쪽
+fn ocr_job(path: &std::path::Path, budget: Duration) -> Result<Out, String> {
+    use super::ocr;
+    let is_pdf = ext_of(path) == "pdf";
+    let r = if is_pdf { ocr::pdf(path, budget) } else { ocr::image(path) };
+    match r {
+        Ok(t) => Ok(Out { kind: OutKind::Ocr, text: tidy(&t) }),
+        Err(e) => {
+            // 판독을 못 해도 PDF는 문서 글자는 남김
+            let doc = if is_pdf { super::pdf::extract(path).map(|t| tidy(&t)).unwrap_or_default() } else { String::new() };
+            let kind = if e == ocr::no_engine_msg() { OutKind::NoEngine } else { OutKind::OcrFailed };
+            Ok(Out { kind, text: doc })
         }
     }
 }

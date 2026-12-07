@@ -2,7 +2,7 @@
 //!
 //! 쪽마다 글꼴 부호화(ToUnicode 우선)로 글자를 풀고, 양식 개체(Form XObject) 안 글자도 읽음.
 //! 낱말 사이 띄어쓰기가 PDF마다 들쭉날쭉해도 내용 검색은 띄어쓰기를 무시하고 맞추므로 괜찮음.
-//! 그림만 있는 PDF(스캔본)는 글자가 없음.
+//! 그림만 있는 PDF(스캔본)는 글자가 없음 → 그런 쪽은 판독(ocr.rs)으로 읽음.
 
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object};
@@ -23,24 +23,29 @@ fn load(path: &Path) -> Result<Document, String> {
 }
 
 pub fn extract(path: &Path) -> Result<String, String> {
+    Ok(extract_pages(path)?.join("\n"))
+}
+
+/// 쪽마다 글 (그림만 있는 쪽은 빈 글 — 판독 대상 찾기에 씀)
+pub fn extract_pages(path: &Path) -> Result<Vec<String>, String> {
     let doc = load(path)?;
     let pages = doc.get_pages();
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(pages.len().min(MAX_PAGES));
+    let mut total = 0usize;
     for (_, pid) in pages.into_iter().take(MAX_PAGES) {
-        let fonts = doc.get_page_fonts(pid).unwrap_or_default();
-        let encs = encodings(&doc, &fonts);
-        let xobjs = page_xobjects(&doc, pid);
-        let data = match doc.get_page_content_with_limit(pid, STREAM_LIMIT) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        if let Ok(content) = Content::decode(&data) {
-            walk(&doc, &content.operations, &[&encs], &xobjs, &mut out, 0);
+        let mut page = String::new();
+        if total <= super::extract::MAX_CHARS * 3 {
+            let fonts = doc.get_page_fonts(pid).unwrap_or_default();
+            let encs = encodings(&doc, &fonts);
+            let xobjs = page_xobjects(&doc, pid);
+            if let Ok(data) = doc.get_page_content_with_limit(pid, STREAM_LIMIT) {
+                if let Ok(content) = Content::decode(&data) {
+                    walk(&doc, &content.operations, &[&encs], &xobjs, &mut page, 0);
+                }
+            }
         }
-        out.push('\n');
-        if out.len() > super::extract::MAX_CHARS * 3 {
-            break;
-        }
+        total += page.len();
+        out.push(page);
     }
     Ok(out)
 }

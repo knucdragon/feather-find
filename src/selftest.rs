@@ -2,7 +2,8 @@
 //!
 //! GitHub Actions 윈도 서버에서 돌림. 통과하면 0, 아니면 1을 돌려줌.
 
-use crate::content::{self, worker::Worker, Store};
+use crate::content::worker::{Job, OutKind, Worker};
+use crate::content::{self, Store};
 use crate::index::{RawEntry, Segment};
 use crate::query::Query;
 use crate::scan::{self, ScanProgress};
@@ -112,11 +113,11 @@ pub fn run(args: &[String]) -> i32 {
     if let (Ok(store), Ok(w)) = (store, worker.as_mut()) {
         let mut ok = 0;
         for p in &docs {
-            match w.extract(p, Duration::from_secs(60)) {
+            match w.run(Job::Text, p, Duration::from_secs(60)).map(|o| o.text) {
                 Ok(t) => {
                     println!("  뽑기 {} → {}자", p.rsplit(['\\', '/']).next().unwrap_or(""), t.chars().count());
                     let e = scan::stat_path(p).unwrap_or(RawEntry { name: String::new(), flags: 0, size: 0, mtime: 0 });
-                    if store.put(p, e.size, e.mtime, content::ST_OK, &t, "").is_ok() {
+                    if store.put(p, e.size, e.mtime, content::ST_OK, &t, "", content::src::DOC).is_ok() {
                         ok += 1;
                     }
                 }
@@ -135,6 +136,50 @@ pub fn run(args: &[String]) -> i32 {
     }
     let _ = std::fs::remove_file(&db);
 
+    // 8) 그림·스캔 PDF 글자 판독
+    let lang = content::ocr::language();
+    println!("  판독 언어: {lang:?}");
+    let need_ocr = std::env::var("FF_REQUIRE_OCR").is_ok();
+    if let Ok(w) = worker.as_mut() {
+        let run = |w: &mut Worker, job: Job, name: &str, secs: u64| {
+            let p = scan::join(dir, name);
+            let t = Instant::now();
+            let r = w.run(job, &p, Duration::from_secs(secs));
+            match &r {
+                Ok(o) => println!("  {job:?} {name} → {:?} {}자 {:?}: {}", o.kind, o.text.chars().count(), t.elapsed(), o.text.chars().take(80).collect::<String>()),
+                Err(e) => println!("  {job:?} {name} → 실패 {e:?}"),
+            }
+            r.ok()
+        };
+        let o = run(w, Job::Text, "캡처 기록.png", 30);
+        check(o.map(|o| o.kind == OutKind::Ocr && o.text.contains("운영 계획")).unwrap_or(false), "깃털 캡처가 남긴 판독 결과 읽기");
+        let o = run(w, Job::Text, "판독시험.png", 30);
+        check(o.map(|o| o.kind == OutKind::NeedOcr).unwrap_or(false), "그림은 판독 기다림으로");
+        let o = run(w, Job::Text, "스캔본.pdf", 30);
+        check(o.map(|o| o.kind == OutKind::NeedOcr).unwrap_or(false), "스캔 PDF 알아봄");
+        let o = run(w, Job::Text, "신청서.pdf", 30);
+        check(o.map(|o| o.kind == OutKind::Doc).unwrap_or(false), "글자 있는 PDF는 판독 안 함");
+        let has = lang.as_deref().map(|l| !l.is_empty()).unwrap_or(false);
+        if has || need_ocr {
+            let norm = |t: &str| t.to_uppercase().replace(' ', "");
+            let o = run(w, Job::Ocr, "판독시험.png", 90);
+            let t = o.map(|o| norm(&o.text)).unwrap_or_default();
+            check(t.contains("SEEDLAB") || t.contains("OCRCHECK"), "그림 글자 판독");
+            if lang.as_deref().map(|l| l.starts_with("ko")).unwrap_or(false) {
+                check(t.contains("판독") || t.contains("시험") || t.contains("문서"), "한글 그림 글자 판독");
+            }
+            let o = run(w, Job::Ocr, "스캔본.pdf", 180);
+            let t = o.map(|o| norm(&o.text)).unwrap_or_default();
+            check(t.contains("SEEDLAB") || t.contains("OCRCHECK"), "스캔 PDF 판독");
+        } else {
+            println!("  (이 PC에 판독 언어가 없어 판독 시험은 건너뜀)");
+        }
+    }
+
+    // 9) 고속 색인 도우미 (CI 서버는 관리자) + 10) 엔진 전체: 고속 색인 → 끄고 바꾸고 켜면 변경 기록으로 따라잡기 → 탐색기 통로 검색
+    #[cfg(windows)]
+    fast_and_engine(dir, &docs_dir_files(dir), &mut check);
+
     if fails.is_empty() {
         println!("SELFTEST OK");
         0
@@ -142,4 +187,160 @@ pub fn run(args: &[String]) -> i32 {
         println!("SELFTEST FAILED: {}", fails.join(", "));
         1
     }
+}
+
+/// 시험 폴더 안 파일 (경로, 크기, 고친 시각)
+#[cfg(windows)]
+fn docs_dir_files(dir: &str) -> Vec<(String, u64, u32)> {
+    let seg = RwLock::new(Segment::new(dir));
+    let prog = ScanProgress::default();
+    scan::scan_into(&seg, 0, dir, 4, false, &prog, &[]);
+    let g = seg.read();
+    (1..g.len() as u32).filter(|&i| !g.is_dir(i) && !g.is_dead(i)).map(|i| (g.path_of(i), g.size[i as usize], g.mtime[i as usize])).collect()
+}
+
+#[cfg(windows)]
+fn fast_and_engine(dir: &str, files: &[(String, u64, u32)], check: &mut impl FnMut(bool, &str)) {
+    use crate::ntfs::{self, client, helper};
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let r = helper::install(&exe);
+    if let Err(e) = &r {
+        println!("  도우미 설치 오류: {e}");
+    }
+    check(r.is_ok() && client::installed(), "고속 색인 도우미 설치(서비스 등록)");
+    let v = client::hello();
+    println!("  도우미 판: {v:?}");
+    check(v == Ok(helper::PROTO), "도우미 켜고 연결 (세션 0 확인)");
+    let letter = dir.chars().next().unwrap_or('C').to_ascii_uppercase();
+    let cancel = AtomicBool::new(false);
+    let t = Instant::now();
+    match client::list(letter, &cancel, |_| {}) {
+        Ok((l, id, pos)) => {
+            println!("  {letter}: 디스크 목록 {}개 {:?} (저널 {id} 위치 {pos})", l.items.len(), t.elapsed());
+            let user = client::my_profile_name();
+            let seg = ntfs::build_segment(&l, &format!("{letter}:\\"), &[], user.as_deref());
+            let mut missing = 0;
+            let mut wrong = 0;
+            for (p, size, mtime) in files {
+                match seg.lookup(p) {
+                    Some(i) => {
+                        if seg.size[i as usize] != *size || seg.mtime[i as usize].abs_diff(*mtime) > 2 {
+                            wrong += 1;
+                            if wrong < 5 {
+                                println!("  다름: {p} 크기 {} / {size}, 시각 {} / {mtime}", seg.size[i as usize], seg.mtime[i as usize]);
+                            }
+                        }
+                    }
+                    None => {
+                        missing += 1;
+                        if missing < 5 {
+                            println!("  없음: {p}");
+                        }
+                    }
+                }
+            }
+            println!("  시험 폴더 파일 {}개 중 없음 {missing}, 다름 {wrong}", files.len());
+            check(!files.is_empty() && missing == 0 && wrong == 0, "디스크 목록이 폴더 훑기와 같음 (이름·크기·시각)");
+            // 변경 기록
+            let a = scan::join(dir, "고속 새 파일 SEED.txt");
+            let _ = std::fs::write(&a, "새 파일");
+            let b = scan::join(dir, "이름 바꿀 파일.txt");
+            let c = scan::join(dir, "이름 바꾼 파일.txt");
+            let _ = std::fs::write(&b, "x");
+            let _ = std::fs::rename(&b, &c);
+            std::thread::sleep(Duration::from_millis(300));
+            match client::since(letter, id, pos) {
+                Ok(client::Since::Paths(ps, next)) => {
+                    let has = |x: &str| ps.iter().any(|p| p.eq_ignore_ascii_case(x));
+                    println!("  변경 기록: {}곳, 다음 위치 {next}", ps.len());
+                    check(has(&a) && has(&b) && has(&c), "변경 기록으로 새로 만듦·이름 바꿈 찾기");
+                }
+                Ok(client::Since::Reset) => check(false, "변경 기록 (처음부터 다시 읽으라고 함)"),
+                Err(e) => {
+                    println!("  변경 기록 오류: {e}");
+                    check(false, "변경 기록 읽기");
+                }
+            }
+            let _ = std::fs::remove_file(&a);
+            let _ = std::fs::remove_file(&c);
+        }
+        Err(e) => {
+            println!("  디스크 목록 오류: {e}");
+            check(false, "디스크 목록 읽기 (도우미)");
+        }
+    }
+    // 시스템 드라이브 속도
+    let t = Instant::now();
+    if let Ok((l, ..)) = client::list('C', &cancel, |_| {}) {
+        println!("  C: 디스크 목록 {}개 {:?}", l.items.len(), t.elapsed());
+    }
+
+    // 10) 엔진 전체
+    let data = std::env::temp_dir().join(format!("ff-selftest-data-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::create_dir_all(&data);
+    std::env::set_var("FF_DATA", &data);
+    let mut st = crate::settings::Settings::default();
+    st.fast_index = true;
+    st.content_index = false;
+    st.first_run_done = true;
+    for d in scan::drives() {
+        let mut r = crate::settings::Settings::default_root(&d);
+        r.enabled = d.path.to_ascii_uppercase().starts_with(letter);
+        st.roots.push(r);
+    }
+    st.save(&data);
+    let wait_ready = |eng: &std::sync::Arc<crate::engine::Engine>, secs: u64| {
+        let t = Instant::now();
+        loop {
+            let ready = eng.slots.read().iter().filter(|s| s.cfg.read().enabled).all(|s| s.state() == crate::engine::SlotState::Ready);
+            if ready || t.elapsed() > Duration::from_secs(secs) {
+                return t.elapsed();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let eng = crate::engine::Engine::start();
+    let took = wait_ready(&eng, 120);
+    let n = eng.total_entries();
+    println!("  엔진 첫 색인 (고속): {n}개 {took:?}");
+    check(n > 1000 && took < Duration::from_secs(60), "엔진 고속 첫 색인");
+    let res = eng.query_sync("seed lab", true, false);
+    check(res.hits.len() >= 3, "엔진 검색 (고속 색인으로)");
+    eng.save_all();
+    eng.shutdown();
+    std::thread::sleep(Duration::from_millis(500));
+    // 꺼진 동안 바뀐 것
+    let z = scan::join(dir, "꺼진 동안 생긴 SEED LAB 파일.txt");
+    let _ = std::fs::write(&z, "따라잡기");
+    let eng2 = crate::engine::Engine::start();
+    let took = wait_ready(&eng2, 60);
+    let log = std::fs::read_to_string(data.join("log.txt")).unwrap_or_default();
+    let caught = log.contains("변경 기록으로 따라잡음");
+    println!("  다시 켬: {took:?}, 따라잡음 기록 {caught}");
+    let found = (0..50).any(|_| {
+        let r = eng2.query_sync("꺼진 동안 생긴", true, false);
+        if r.hits.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+            false
+        } else {
+            true
+        }
+    });
+    check(caught && found, "꺼진 동안 바뀐 것을 변경 기록으로 따라잡기");
+    // 탐색기 통로
+    let a = crate::pipe::answer(&eng2, "Q\tn\t50\tseed lab");
+    let rows = a.lines().filter(|l| l.starts_with("R\t")).count();
+    println!("  통로 답: {} (결과 {rows}줄)", a.lines().next().unwrap_or(""));
+    check(a.starts_with("H\t") && a.ends_with("E\n") && rows >= 3, "탐색기 통로 검색 답");
+    eng2.shutdown();
+    let _ = std::fs::remove_file(&z);
+    for l in log.lines().filter(|l| l.contains("고속") || l.contains("변경 기록")) {
+        println!("  기록: {l}");
+    }
+    // 도우미 지우기
+    let r = helper::remove();
+    std::thread::sleep(Duration::from_millis(500));
+    check(r.is_ok() && !client::installed(), "도우미 지우기");
+    std::env::remove_var("FF_DATA");
 }

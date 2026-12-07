@@ -7,6 +7,7 @@
 
 pub mod extract;
 pub mod hwp;
+pub mod ocr;
 pub mod pdf;
 pub mod worker;
 
@@ -21,6 +22,20 @@ pub const ST_EMPTY: i64 = 2;
 pub const ST_FAILED: i64 = 3;
 pub const ST_SKIPPED: i64 = 4;
 
+/// 글자를 어디서 얻었나 (docs.src)
+pub mod src {
+    /// 문서 안 글자
+    pub const DOC: u8 = 0;
+    /// 그림·스캔 쪽을 판독한 글자 (깃털 캡처 판독 결과 포함)
+    pub const OCR: u8 = 1;
+    /// 판독 기다림 (문서 글자만 들어 있음)
+    pub const OCR_WAIT: u8 = 2;
+    /// 판독하다 실패 (손상된 그림 등)
+    pub const OCR_FAIL: u8 = 3;
+    /// 윈도에 판독 언어가 없어 판독 못 함 — 언어를 설치하면 다시 판독
+    pub const OCR_NOENGINE: u8 = 4;
+}
+
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)] // 크기·시각은 다음 판 미리 보기 창에서 씀
 pub struct ContentHit {
@@ -33,6 +48,8 @@ pub struct ContentHit {
     pub snippet: String,
     /// 미리 보기 안에서 검색어 자리(바이트)
     pub marks: Vec<(usize, usize)>,
+    /// 글자 출처 (src::DOC·src::OCR)
+    pub src: u8,
 }
 
 pub struct Store {
@@ -64,7 +81,7 @@ pub fn is_joiner(c: char) -> bool {
 }
 
 /// 색인 방식이 바뀌면 올림 (예전 색인은 지우고 다시 읽음)
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 
 /// 본문 → 조각 낱말들 (띄어쓰기 무시, 문장 부호에서 끊음)
 pub fn grams_of(text: &str) -> String {
@@ -248,7 +265,17 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
-        if ver != SCHEMA {
+        if ver == 2 {
+            // 2 → 3: 글자 출처 열만 더함 (다시 읽지 않음)
+            let has_docs: bool = conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='docs'", [], |r| r.get::<_, i64>(0))
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            if has_docs {
+                conn.execute_batch("ALTER TABLE docs ADD COLUMN src INTEGER NOT NULL DEFAULT 0;")?;
+            }
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA};"))?;
+        } else if ver != SCHEMA {
             // 예전 방식 색인은 지우고 새로 (문서는 다시 읽음)
             conn.execute_batch("DROP TABLE IF EXISTS grams; DROP TABLE IF EXISTS body; DROP TABLE IF EXISTS docs;")?;
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA};"))?;
@@ -265,7 +292,8 @@ impl Store {
                 mtime INTEGER NOT NULL,
                 status INTEGER NOT NULL,
                 chars INTEGER NOT NULL DEFAULT 0,
-                note TEXT
+                note TEXT,
+                src INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS docs_mtime ON docs(mtime);
              CREATE INDEX IF NOT EXISTS docs_name ON docs(name, size, mtime);
@@ -281,27 +309,35 @@ impl Store {
             .unwrap_or(0) as u64
     }
 
-    /// (아이디, 크기, 수정 시각, 상태)
-    pub fn lookup(&self, path: &str) -> Option<(i64, u64, u32, i64)> {
+    pub fn count_src(&self, src: u8) -> u64 {
         self.conn
-            .query_row("SELECT id, size, mtime, status FROM docs WHERE path = ?1", [path], |r| {
-                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u32, r.get(3)?))
+            .query_row("SELECT COUNT(*) FROM docs WHERE src = ?1", [src as i64], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u64
+    }
+
+    /// (아이디, 크기, 수정 시각, 상태, 글자 출처)
+    pub fn lookup(&self, path: &str) -> Option<(i64, u64, u32, i64, u8)> {
+        self.conn
+            .query_row("SELECT id, size, mtime, status, src FROM docs WHERE path = ?1", [path], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u32, r.get(3)?, r.get::<_, i64>(4)? as u8))
             })
             .optional()
             .ok()
             .flatten()
     }
 
-    /// 경로 → (크기, 수정 시각, 상태) 모두 (뿌리 아래만)
-    pub fn all_under(&self, root: &str) -> HashMap<String, (u64, u32, i64)> {
+    /// 경로 → (크기, 수정 시각, 상태, 글자 출처) 모두 (뿌리 아래만)
+    pub fn all_under(&self, root: &str) -> HashMap<String, (u64, u32, i64, u8)> {
         let mut m = HashMap::new();
-        let Ok(mut st) = self.conn.prepare("SELECT path, size, mtime, status FROM docs") else { return m };
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u32, r.get::<_, i64>(3)?)));
+        let Ok(mut st) = self.conn.prepare("SELECT path, size, mtime, status, src FROM docs") else { return m };
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u32, r.get::<_, i64>(3)?, r.get::<_, i64>(4)? as u8))
+        });
         if let Ok(rows) = rows {
             let rl = crate::scan::norm_lower(root);
-            for (p, s, t, stt) in rows.flatten() {
+            for (p, s, t, stt, src) in rows.flatten() {
                 if crate::scan::norm_lower(&p).starts_with(&rl) {
-                    m.insert(p, (s, t, stt));
+                    m.insert(p, (s, t, stt, src));
                 }
             }
         }
@@ -371,7 +407,7 @@ impl Store {
     }
 
     /// 뽑은 결과 저장 (있던 기록은 바꿈)
-    pub fn put(&self, path: &str, size: u64, mtime: u32, status: i64, text: &str, note: &str) -> rusqlite::Result<()> {
+    pub fn put(&self, path: &str, size: u64, mtime: u32, status: i64, text: &str, note: &str, src: u8) -> rusqlite::Result<()> {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
         let tx = self.conn.unchecked_transaction()?;
         let id: i64 = match self.lookup(path) {
@@ -379,15 +415,15 @@ impl Store {
                 self.conn.execute("DELETE FROM grams WHERE rowid = ?1", [id])?;
                 self.conn.execute("DELETE FROM body WHERE id = ?1", [id])?;
                 self.conn.execute(
-                    "UPDATE docs SET name=?1, size=?2, mtime=?3, status=?4, chars=?5, note=?6 WHERE id=?7",
-                    params![name, size as i64, mtime as i64, status, text.chars().count() as i64, note, id],
+                    "UPDATE docs SET name=?1, size=?2, mtime=?3, status=?4, chars=?5, note=?6, src=?7 WHERE id=?8",
+                    params![name, size as i64, mtime as i64, status, text.chars().count() as i64, note, src as i64, id],
                 )?;
                 id
             }
             None => {
                 self.conn.execute(
-                    "INSERT INTO docs(path, name, size, mtime, status, chars, note) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    params![path, name, size as i64, mtime as i64, status, text.chars().count() as i64, note],
+                    "INSERT INTO docs(path, name, size, mtime, status, chars, note, src) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![path, name, size as i64, mtime as i64, status, text.chars().count() as i64, note, src as i64],
                 )?;
                 self.conn.last_insert_rowid()
             }
@@ -400,7 +436,6 @@ impl Store {
         tx.commit()
     }
 
-    #[allow(dead_code)] // 다음 판: 본문 미리 보기
     pub fn text_of(&self, path: &str) -> Option<String> {
         let z: Vec<u8> = self
             .conn
@@ -435,7 +470,7 @@ impl Store {
         };
         let Ok(mut st) = self
             .conn
-            .prepare_cached("SELECT d.path, d.size, d.mtime, b.z FROM docs d JOIN body b ON b.id = d.id WHERE d.id = ?1")
+            .prepare_cached("SELECT d.path, d.size, d.mtime, b.z, d.src FROM docs d JOIN body b ON b.id = d.id WHERE d.id = ?1")
         else {
             return (out, false);
         };
@@ -446,13 +481,15 @@ impl Store {
                 break;
             }
             let row = st
-                .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?)))
+                .query_row([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?))
+                })
                 .optional();
-            let Ok(Some((path, size, mtime, z))) = row else { continue };
+            let Ok(Some((path, size, mtime, z, src))) = row else { continue };
             let Ok(raw) = lz4_flex::decompress_size_prepended(&z) else { continue };
             let Ok(text) = std::str::from_utf8(&raw) else { continue };
             if let Some((count, snippet, marks)) = verify(text, &needles) {
-                out.push(ContentHit { path, size: size as u64, mtime: mtime as u32, count, snippet, marks });
+                out.push(ContentHit { path, size: size as u64, mtime: mtime as u32, count, snippet, marks, src: src as u8 });
             }
         }
         (out, truncated)
@@ -498,17 +535,19 @@ mod tests {
         let sep = crate::index::SEP as char;
         let p1 = format!("{}docs{sep}a.hwp", if cfg!(windows) { "C:\\" } else { "/" });
         let p2 = format!("{}docs{sep}b.pdf", if cfg!(windows) { "C:\\" } else { "/" });
-        s.put(&p1, 10, 100, ST_OK, "씨드랩 seed lab 운영계획 및 예산", "").unwrap();
-        s.put(&p2, 20, 200, ST_OK, "기술이전 계약서 — seed lab 관련 없음? 아니 seed  lab 있음", "").unwrap();
+        s.put(&p1, 10, 100, ST_OK, "씨드랩 seed lab 운영계획 및 예산", "", src::DOC).unwrap();
+        s.put(&p2, 20, 200, ST_OK, "기술이전 계약서 — seed lab 관련 없음? 아니 seed  lab 있음", "", src::OCR).unwrap();
         let cancel = AtomicBool::new(false);
         let (hits, _) = s.search(&["seed lab".into()], 10, Duration::from_secs(2), &cancel);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, p2, "최근 문서 먼저");
         assert_eq!(hits[0].count, 2);
+        assert_eq!(hits[0].src, src::OCR);
+        assert_eq!(s.lookup(&p2).map(|x| x.4), Some(src::OCR));
         let (hits, _) = s.search(&["운영계획".into()], 10, Duration::from_secs(2), &cancel);
         assert_eq!(hits.len(), 1);
         // 다시 넣기 (바뀜)
-        s.put(&p1, 11, 101, ST_OK, "완전히 다른 내용", "").unwrap();
+        s.put(&p1, 11, 101, ST_OK, "완전히 다른 내용", "", src::DOC).unwrap();
         let (hits, _) = s.search(&["운영계획".into()], 10, Duration::from_secs(2), &cancel);
         assert!(hits.is_empty());
         assert_eq!(s.count_ok(), 2);

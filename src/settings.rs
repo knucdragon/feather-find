@@ -49,6 +49,10 @@ pub struct Settings {
     pub phrase: bool,
     /// 이보다 큰 문서는 내용 색인 안 함 (MB)
     pub content_max_mb: u32,
+    /// 그림·스캔 PDF 글자 판독 (윈도 내장 판독 기능)
+    pub ocr: bool,
+    /// 고속 색인(NTFS 직접 읽기) — 관리자 승인을 한 번 받아 도우미를 설치함
+    pub fast_index: bool,
     pub theme: Theme,
     pub view: ViewMode,
     pub sort: SortBy,
@@ -73,6 +77,8 @@ impl Default for Settings {
             content_search: true,
             phrase: true,
             content_max_mb: 100,
+            ocr: true,
+            fast_index: false,
             theme: Theme::System,
             view: ViewMode::Cards,
             sort: SortBy::Relevance,

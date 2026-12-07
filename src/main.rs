@@ -4,6 +4,8 @@
 mod content;
 mod engine;
 mod index;
+mod ntfs;
+mod pipe;
 mod platform;
 mod query;
 mod scan;
@@ -59,6 +61,22 @@ fn main() {
     let background = args.iter().any(|a| a == "--background");
     #[cfg(windows)]
     {
+        // 고속 색인 도우미 (서비스로 실행 · 관리자 권한으로 설치/지우기)
+        if args.iter().any(|a| a == "--helper-service") {
+            std::process::exit(ntfs::helper::run_service());
+        }
+        if let Some(k) = args.iter().position(|a| a == "--helper-install") {
+            let client = args.get(k + 1).cloned().unwrap_or_default();
+            let r = ntfs::helper::install(&client);
+            if let Err(e) = &r {
+                platform::log(&format!("도우미 설치 실패: {e}"));
+            }
+            std::process::exit(if r.is_ok() { 0 } else { 2 });
+        }
+        if args.iter().any(|a| a == "--helper-remove") {
+            let r = ntfs::helper::remove();
+            std::process::exit(if r.is_ok() { 0 } else { 2 });
+        }
         if args.iter().any(|a| a == "--quit" || a == "/quit") {
             win::quit_existing();
             win::wait_exit(8000);
@@ -69,14 +87,26 @@ fn main() {
             win::quit_existing();
             win::wait_exit(8000);
             platform::set_autostart(false);
+            // 고속 색인 도우미에게 알림 → 실행 파일이 지워지면 도우미도 스스로 정리
+            ntfs::client::bye();
             let _ = std::fs::remove_dir_all(platform::data_dir());
             return;
+        }
+        // 깃털 탐색기 등: `--query 검색어` → 떠 있는 깃털 찾기 창을 그 검색어로
+        if let Some(k) = args.iter().position(|a| a == "--query") {
+            let q = args.get(k + 1).cloned().unwrap_or_default();
+            if pipe::ask(&format!("S\t{q}")).is_some() {
+                return;
+            }
+            std::env::set_var("FF_QUERY", &q);
         }
         if !win::single_instance(!background) {
             return;
         }
     }
     let eng = engine::Engine::start();
+    #[cfg(windows)]
+    pipe::start(eng.clone());
     let st = eng.settings.read().clone();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

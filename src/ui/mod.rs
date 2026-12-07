@@ -926,10 +926,11 @@ impl App {
         let c = self.content_of(h).cloned();
         if !recent {
             let both = h.m & M_NAME != 0 && h.m & M_CONTENT != 0;
+            let ocr = c.as_ref().map(|c| c.src == crate::content::src::OCR).unwrap_or(false);
             let (label, bg, fg) = if both {
-                ("제목·내용", p.accent_soft, p.accent)
+                (if ocr { "제목·그림 글자" } else { "제목·내용" }, p.accent_soft, p.accent)
             } else if h.m & M_CONTENT != 0 {
-                ("내용", if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) }, p.ok)
+                (if ocr { "그림 글자" } else { "내용" }, if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) }, p.ok)
             } else {
                 ("제목", p.bg_bar, p.text2)
             };
@@ -1021,10 +1022,11 @@ impl App {
         x += cols[2];
         ui.painter().text(egui::pos2(x + 10.0, cy), Align2::LEFT_CENTER, fmt::stamp(row.mtime), theme::body(12.5), p.text2);
         x += cols[3];
+        let ocr = self.content_of(h).map(|c| c.src == crate::content::src::OCR).unwrap_or(false);
         let m = if h.m & M_NAME != 0 && h.m & M_CONTENT != 0 {
-            "제목·내용"
+            if ocr { "제목·그림" } else { "제목·내용" }
         } else if h.m & M_CONTENT != 0 {
-            "내용"
+            if ocr { "그림 글자" } else { "내용" }
         } else if h.m & M_NAME != 0 {
             "제목"
         } else {
@@ -1263,6 +1265,8 @@ impl App {
                     ui.add_space(14.0);
                     self.section_content(ui);
                     ui.add_space(14.0);
+                    self.section_fast(ui);
+                    ui.add_space(14.0);
                     self.section_view(ui);
                     ui.add_space(14.0);
                     self.section_about(ui);
@@ -1436,6 +1440,88 @@ impl App {
             if ui.button(if paused { "다시 읽기 시작" } else { "잠시 멈춤" }).clicked() {
                 self.eng.content_paused.store(!paused, Ordering::Relaxed);
             }
+            ui.add_space(10.0);
+            // 그림·스캔 PDF 글자 판독
+            let mut ocr_on = self.eng.settings.read().ocr;
+            if toggle_row(ui, &p, "그림·스캔 PDF 속 글자도 읽기 (글자 판독)", &mut ocr_on) {
+                self.eng.update_settings(|s| s.ocr = ocr_on);
+                if ocr_on {
+                    self.eng.rescan_content();
+                }
+            }
+            ui.label(
+                egui::RichText::new("캡처·사진으로 찍은 문서·스캔한 PDF의 글자를 윈도 내장 판독 기능으로 읽어 둠 · 보통 문서를 다 읽은 뒤 쉬는 틈에 천천히 · 깃털 캡처가 이미 읽은 그림은 다시 읽지 않음")
+                    .font(theme::body(12.0))
+                    .color(p.text3),
+            );
+            let lang = self.eng.cstats.ocr_lang.lock().clone();
+            let opend = self.eng.cstats.ocr_pending.load(Ordering::Relaxed);
+            let odone = self.eng.cstats.ocr_done.load(Ordering::Relaxed);
+            match lang.as_deref() {
+                Some("") => {
+                    ui.label(
+                        egui::RichText::new("이 PC에는 글자 판독 언어가 없음 → 윈도 설정 › 시간 및 언어 › 언어 및 지역 › 한국어 › 언어 옵션에서 '광학 문자 인식'을 설치하면 자동으로 읽기 시작함")
+                            .font(theme::body(12.5))
+                            .color(p.danger),
+                    );
+                }
+                Some(l) if ocr_on => {
+                    ui.label(
+                        egui::RichText::new(format!("판독 언어 {l} · 남은 그림·스캔 문서 {}개{}", fmt::num(opend), if odone > 0 { format!(" · 이번에 읽은 것 {}개", fmt::num(odone)) } else { String::new() }))
+                            .font(theme::body(12.5))
+                            .color(p.text2),
+                    );
+                }
+                _ => {}
+            }
+        });
+        self.icons = icons;
+    }
+
+    fn section_fast(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let mut icons = std::mem::replace(&mut self.icons, Icons::new());
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.section_title(
+                ui,
+                "26A1",
+                "고속 색인 (관리자 권한)",
+                "NTFS 디스크 목록을 직접 읽어 수십만 개 파일도 몇 초 만에 색인 · 꺼 둔 동안 바뀐 것도 켤 때 변경 기록으로 바로 따라잡음",
+                &mut icons,
+            );
+            let busy = self.eng.fast_busy.load(Ordering::Relaxed);
+            let mut on = self.eng.settings.read().fast_index;
+            if busy {
+                ui.add_enabled_ui(false, |ui| {
+                    let mut v = on;
+                    toggle_row(ui, &p, "고속 색인 쓰기", &mut v);
+                });
+            } else if toggle_row(ui, &p, "고속 색인 쓰기", &mut on) {
+                self.eng.set_fast(on);
+            }
+            ui.label(
+                egui::RichText::new("처음 켤 때 한 번만 관리자 승인 창이 뜸 · 작은 도우미 서비스가 필요할 때만 켜지고 쉬면 꺼짐 · 읽기만 하며, 다른 사용자 폴더는 색인하지 않음 · 깃털 찾기를 지우면 도우미도 함께 정리됨")
+                    .font(theme::body(12.0))
+                    .color(p.text3),
+            );
+            let msg = self.eng.fast_msg.lock().clone();
+            let st = self.eng.fast_state.load(Ordering::Relaxed);
+            let line = if !msg.is_empty() {
+                Some((msg, p.text2))
+            } else if on && st == 1 {
+                Some(("도우미가 설치되어 있지 않음 — 스위치를 껐다 켜면 다시 설치함".to_string(), p.danger))
+            } else if on && st == 3 {
+                Some(("도우미가 예전 판임 — 스위치를 껐다 켜면 새 판으로 바꿈".to_string(), p.danger))
+            } else if on && st == 2 {
+                let n = self.eng.slots.read().iter().filter(|s| s.cfg.read().enabled && matches!(s.cfg.read().kind, crate::scan::DriveKind::Local | crate::scan::DriveKind::Usb)).count();
+                Some((format!("사용 중 · 내부·USB 드라이브 {n}곳"), p.ok))
+            } else {
+                None
+            };
+            if let Some((t, c)) = line {
+                ui.label(egui::RichText::new(t).font(theme::body(12.5)).color(c));
+            }
         });
         self.icons = icons;
     }
@@ -1554,6 +1640,14 @@ impl eframe::App for App {
                 std::process::exit(0);
             }
             if crate::win::take_shown() {
+                self.focus_search = true;
+                self.list_focus = false;
+                ctx.request_repaint();
+            }
+            // 깃털 탐색기에서 'PC 전체에서 찾기' → 이 검색어로
+            if let Some(q) = crate::pipe::take_query() {
+                self.page = Page::Search;
+                self.query = q;
                 self.focus_search = true;
                 self.list_focus = false;
                 ctx.request_repaint();

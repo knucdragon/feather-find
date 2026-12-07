@@ -1,6 +1,7 @@
 //! 엔진 — 드라이브마다 색인을 불러오고·훑고·감시하며, 검색 요청을 받아 결과를 만듦
 
-use crate::content::{self, worker::Worker, worker::WorkerError, ContentHit, Store};
+use crate::content::worker::{Job, OutKind, Worker, WorkerError};
+use crate::content::{self, ocr, src, ContentHit, Store};
 use crate::index::{fl, now_secs, RawEntry, Segment, NONE};
 use crate::query::{ext_of, Query};
 use crate::scan::{self, DriveKind, ScanProgress};
@@ -55,6 +56,8 @@ pub struct Slot {
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     last_full: AtomicU64,
     busy: AtomicBool,
+    /// 고속 색인: (저널 번호, 안전하게 저장해 둘 위치) — 0 이면 모름
+    usn: Mutex<(u64, i64)>,
 }
 
 impl Slot {
@@ -122,6 +125,8 @@ struct QItem {
     pri: u64,
     path: String,
     ready_at: u64,
+    /// 그림·스캔 쪽 판독 (보통 문서를 다 읽은 뒤에)
+    ocr: bool,
 }
 impl Ord for QItem {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
@@ -140,6 +145,12 @@ pub struct ContentStats {
     pub done_now: AtomicU64,
     pub failed: AtomicU64,
     pub current: Mutex<String>,
+    /// 대기열 안 판독 일감 수
+    pub ocr_pending: AtomicU64,
+    /// 판독한 그림·스캔 문서 수 (이번 실행)
+    pub ocr_done: AtomicU64,
+    /// 윈도 판독 언어 (확인 전 None, 없으면 Some(""))
+    pub ocr_lang: Mutex<Option<String>>,
 }
 
 pub struct Engine {
@@ -160,6 +171,20 @@ pub struct Engine {
     pub cstats: ContentStats,
     pub content_paused: AtomicBool,
     quitting: AtomicBool,
+    /// 고속 색인 상태 (0 모름 · 1 도우미 없음 · 2 쓸 수 있음 · 3 도우미가 낡음)
+    pub fast_state: AtomicU8,
+    pub fast_busy: AtomicBool,
+    pub fast_msg: Mutex<String>,
+}
+
+/// 저장해 둔 색인을 변경 기록으로 맞춘 결과
+#[cfg_attr(not(windows), allow(dead_code))]
+enum CatchUp {
+    Done,
+    /// 처음부터 다시 읽어야 함 (고속)
+    Rebuild,
+    /// 고속 색인을 쓸 수 없음 → 보통 방식
+    Unavailable,
 }
 
 enum WatchMsg {
@@ -219,6 +244,9 @@ impl Engine {
             cstats: ContentStats::default(),
             content_paused: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
+            fast_state: AtomicU8::new(0),
+            fast_busy: AtomicBool::new(false),
+            fast_msg: Mutex::new(String::new()),
         });
         eng.cstats.docs.store(docs, Ordering::Relaxed);
         for r in settings.roots.iter() {
@@ -282,6 +310,7 @@ impl Engine {
             watcher: Mutex::new(None),
             last_full: AtomicU64::new(0),
             busy: AtomicBool::new(false),
+            usn: Mutex::new((0, 0)),
         });
         slots.push(slot.clone());
         drop(slots);
@@ -319,6 +348,18 @@ impl Engine {
                 slot.set_state(SlotState::Ready);
                 self.repaint();
                 self.start_watch(&slot);
+                // 고속 색인: 꺼져 있던 동안 바뀐 것을 변경 기록으로 바로 따라잡음 (다시 훑지 않음)
+                match self.catch_up(&slot) {
+                    CatchUp::Done => {
+                        self.reconcile_content(&slot);
+                        return;
+                    }
+                    CatchUp::Rebuild => {
+                        self.verify(&slot);
+                        return;
+                    }
+                    CatchUp::Unavailable => {}
+                }
                 self.reconcile_content(&slot);
                 if age > VERIFY_AFTER_SECS {
                     self.verify(&slot);
@@ -361,6 +402,29 @@ impl Engine {
         self.bump();
         *slot.replay.lock() = Some(Vec::new());
         self.start_watch(slot);
+        // 고속 색인: 디스크 목록을 통째로 읽어 몇 초 만에
+        if let Some(seg) = self.fast_segment(slot, &prog) {
+            let replay = {
+                let mut g = slot.seg.write();
+                let mut seg = seg;
+                seg.gen = g.gen.wrapping_add(1).max(1);
+                seg.serial = g.serial;
+                *g = seg;
+                slot.replay.lock().take().unwrap_or_default()
+            };
+            for p in replay {
+                self.apply_path(slot, &p);
+            }
+            slot.seg.write().scanned_at = now_secs();
+            slot.last_full.store(now_secs(), Ordering::Relaxed);
+            slot.set_state(SlotState::Ready);
+            slot.busy.store(false, Ordering::SeqCst);
+            self.bump();
+            self.repaint();
+            self.save_slot(slot);
+            self.reconcile_content(slot);
+            return;
+        }
         let excludes = self.excludes();
         let kind = slot.cfg.read().kind;
         // 진행 상황 알림
@@ -414,16 +478,21 @@ impl Engine {
         *slot.replay.lock() = Some(Vec::new());
         let prog = Arc::new(ScanProgress::default());
         *slot.prog.write() = prog.clone();
-        let fresh = RwLock::new(Segment::new(&slot.path));
-        let excludes = self.excludes();
-        let kind = slot.cfg.read().kind;
-        scan::scan_into(&fresh, 0, &slot.path, Self::threads_for(kind).min(4), true, &prog, &excludes);
-        if prog.cancel.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) {
-            *slot.replay.lock() = None;
-            self.after_cancel(slot);
-            return;
-        }
-        let mut seg = fresh.into_inner();
+        let mut seg = match self.fast_segment(slot, &prog) {
+            Some(s) => s,
+            None => {
+                let fresh = RwLock::new(Segment::new(&slot.path));
+                let excludes = self.excludes();
+                let kind = slot.cfg.read().kind;
+                scan::scan_into(&fresh, 0, &slot.path, Self::threads_for(kind).min(4), true, &prog, &excludes);
+                if prog.cancel.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) {
+                    *slot.replay.lock() = None;
+                    self.after_cancel(slot);
+                    return;
+                }
+                fresh.into_inner()
+            }
+        };
         seg.scanned_at = now_secs();
         let replay = {
             let mut g = slot.seg.write();
@@ -688,7 +757,195 @@ impl Engine {
             crate::platform::log(&format!("색인 저장 실패 {}: {e}", slot.path));
         } else {
             slot.dirty.store(false, Ordering::Relaxed);
+            drop(g);
+            self.save_usn(slot);
         }
+    }
+
+    // ───────────── 고속 색인 (NTFS 디스크 목록·변경 기록) ─────────────
+
+    /// 고속 색인을 쓸 드라이브면 드라이브 문자
+    fn fast_letter(&self, slot: &Slot) -> Option<char> {
+        if !cfg!(windows) || !self.settings.read().fast_index || self.fast_state.load(Ordering::Relaxed) == 1 {
+            return None;
+        }
+        if !matches!(slot.cfg.read().kind, DriveKind::Local | DriveKind::Usb) {
+            return None;
+        }
+        let b = slot.path.as_bytes();
+        (b.len() == 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && b[0].is_ascii_alphabetic()).then(|| (b[0] as char).to_ascii_uppercase())
+    }
+
+    fn usn_file(&self, root: &str) -> PathBuf {
+        self.seg_file(root).with_extension("usn")
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn load_usn(&self, slot: &Slot) -> Option<(u64, i64)> {
+        let t = std::fs::read_to_string(self.usn_file(&slot.path)).ok()?;
+        let mut it = t.split_ascii_whitespace();
+        let id: u64 = it.next()?.parse().ok()?;
+        let pos: i64 = it.next()?.parse().ok()?;
+        (id != 0).then_some((id, pos))
+    }
+
+    /// 색인과 함께 변경 기록 위치 저장: 지난번에 물어 둔 위치를 씀(그 앞 변경은 이미 색인에 다 들어감)
+    fn save_usn(&self, slot: &Slot) {
+        let Some(_letter) = self.fast_letter(slot) else { return };
+        let (id, safe) = *slot.usn.lock();
+        if id == 0 {
+            return;
+        }
+        let _ = std::fs::write(self.usn_file(&slot.path), format!("{id} {safe}"));
+        #[cfg(windows)]
+        if let Ok((nid, now)) = crate::ntfs::client::usn(_letter) {
+            if nid == id {
+                *slot.usn.lock() = (id, now);
+            }
+        }
+    }
+
+    /// 도우미로 디스크 목록을 읽어 새 조각을 만듦 (안 되면 None → 보통 훑기)
+    #[allow(unused_variables)]
+    fn fast_segment(&self, slot: &Slot, prog: &ScanProgress) -> Option<Segment> {
+        let letter = self.fast_letter(slot)?;
+        #[cfg(windows)]
+        {
+            let t = Instant::now();
+            let (l, id, pos) = match crate::ntfs::client::list(letter, &prog.cancel, |n| prog.files.store(n, Ordering::Relaxed)) {
+                Ok(x) => x,
+                Err(e) => {
+                    crate::platform::log(&format!("고속 색인을 쓰지 못함 {}: {e}", slot.path));
+                    *self.fast_msg.lock() = format!("{}: {e}", slot.path);
+                    return None;
+                }
+            };
+            let read = t.elapsed();
+            let user = crate::ntfs::client::my_profile_name();
+            let seg = crate::ntfs::build_segment(&l, &slot.path, &self.excludes(), user.as_deref());
+            let dirs = (1..seg.len() as u32).filter(|&i| seg.is_dir(i)).count() as u64;
+            prog.dirs.store(dirs, Ordering::Relaxed);
+            prog.files.store(seg.live().saturating_sub(1) as u64 - dirs, Ordering::Relaxed);
+            *slot.usn.lock() = (id, pos);
+            crate::platform::log(&format!("고속 색인 {}: {}개 (읽기 {:?}, 전체 {:?})", slot.path, seg.live().saturating_sub(1), read, t.elapsed()));
+            Some(seg)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = letter;
+            None
+        }
+    }
+
+    /// 저장해 둔 색인을 변경 기록으로 지금 상태에 맞춤
+    fn catch_up(self: &Arc<Self>, slot: &Arc<Slot>) -> CatchUp {
+        let Some(_letter) = self.fast_letter(slot) else { return CatchUp::Unavailable };
+        #[cfg(windows)]
+        {
+            use crate::ntfs::client::{since, Since};
+            let Some((id, pos)) = self.load_usn(slot) else { return CatchUp::Rebuild };
+            let t = Instant::now();
+            match since(_letter, id, pos) {
+                Ok(Since::Paths(paths, next)) => {
+                    if paths.len() > 150_000 {
+                        return CatchUp::Rebuild;
+                    }
+                    let excludes = self.excludes();
+                    let n = paths.len();
+                    for p in paths {
+                        if !scan::is_excluded(&p, &excludes) {
+                            self.apply_path(slot, &p);
+                        }
+                    }
+                    *slot.usn.lock() = (id, next);
+                    slot.last_full.store(now_secs(), Ordering::Relaxed);
+                    slot.dirty.store(true, Ordering::Relaxed);
+                    self.bump();
+                    self.repaint();
+                    self.save_slot(slot);
+                    crate::platform::log(&format!("변경 기록으로 따라잡음 {}: {n}곳 {:?}", slot.path, t.elapsed()));
+                    CatchUp::Done
+                }
+                Ok(Since::Reset) => CatchUp::Rebuild,
+                Err(e) => {
+                    crate::platform::log(&format!("변경 기록을 읽지 못함 {}: {e}", slot.path));
+                    CatchUp::Unavailable
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        CatchUp::Unavailable
+    }
+
+    /// 도우미 상태 확인 (관리 스레드에서)
+    fn check_fast(&self) {
+        #[cfg(windows)]
+        {
+            use crate::ntfs::client;
+            let st = if !client::installed() {
+                1
+            } else if client::hello().map(|v| v >= crate::ntfs::helper::PROTO).unwrap_or(false) {
+                2
+            } else {
+                3
+            };
+            self.fast_state.store(st, Ordering::Relaxed);
+        }
+        #[cfg(not(windows))]
+        self.fast_state.store(1, Ordering::Relaxed);
+    }
+
+    /// 고속 색인 켜기·끄기 (관리자 승인 창이 뜸)
+    pub fn set_fast(self: &Arc<Self>, on: bool) {
+        if self.fast_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let e = self.clone();
+        std::thread::spawn(move || {
+            *e.fast_msg.lock() = "관리자 승인을 기다리는 중…".into();
+            e.repaint();
+            #[cfg(windows)]
+            {
+                use crate::ntfs::client;
+                if on {
+                    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                    match client::run_elevated(&format!("--helper-install \"{exe}\"")) {
+                        Ok(0) => {
+                            e.update_settings(|s| s.fast_index = true);
+                            e.check_fast();
+                            *e.fast_msg.lock() = "켜짐 — 드라이브 목록을 다시 읽는 중".into();
+                            e.repaint();
+                            let slots = e.slots.read().clone();
+                            for s in slots {
+                                if s.cfg.read().enabled && e.fast_letter(&s).is_some() && s.state() == SlotState::Ready {
+                                    e.verify(&s);
+                                }
+                            }
+                            *e.fast_msg.lock() = String::new();
+                        }
+                        Ok(code) => *e.fast_msg.lock() = format!("도우미를 설치하지 못함 (코드 {code})"),
+                        Err(m) => *e.fast_msg.lock() = m,
+                    }
+                } else {
+                    e.update_settings(|s| s.fast_index = false);
+                    match client::run_elevated("--helper-remove") {
+                        Ok(0) => {
+                            e.fast_state.store(1, Ordering::Relaxed);
+                            *e.fast_msg.lock() = String::new();
+                        }
+                        Ok(code) => *e.fast_msg.lock() = format!("꺼짐 (도우미는 지우지 못함, 코드 {code})"),
+                        Err(m) => *e.fast_msg.lock() = format!("꺼짐 (도우미는 남아 있음: {m})"),
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = on;
+                *e.fast_msg.lock() = "윈도에서만 쓸 수 있음".into();
+            }
+            e.fast_busy.store(false, Ordering::SeqCst);
+            e.repaint();
+        });
     }
 
     pub fn save_all(&self) {
@@ -710,6 +967,17 @@ impl Engine {
 
     /// 주기 작업: 저장, 감시가 안 되는 드라이브 다시 훑기, 연결 확인
     fn maint_loop(self: Arc<Self>) {
+        // 글자 판독 언어 확인 (화면 스레드가 아닌 여기서 — 판독 기능은 MTA에서 부름)
+        let lang = ocr::language().unwrap_or_default();
+        let had_none = self.store_r.lock().as_ref().map(|s| s.count_src(src::OCR_NOENGINE)).unwrap_or(0);
+        let ok = !lang.is_empty();
+        *self.cstats.ocr_lang.lock() = Some(lang);
+        self.check_fast();
+        if ok && had_none > 0 {
+            // 판독 언어가 새로 생김 → 못 읽었던 그림을 다시
+            self.rescan_content();
+        }
+        self.repaint();
         let mut tick = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(30));
@@ -861,6 +1129,19 @@ impl Engine {
         Ok(())
     }
 
+    /// 내용 대기열만 다시 맞춤 (판독을 켰을 때 등 — 파일 목록은 다시 훑지 않음)
+    pub fn rescan_content(self: &Arc<Self>) {
+        let e = self.clone();
+        std::thread::spawn(move || {
+            let slots = e.slots.read().clone();
+            for s in slots {
+                if s.state() == SlotState::Ready {
+                    e.reconcile_content(&s);
+                }
+            }
+        });
+    }
+
     pub fn set_excludes(self: &Arc<Self>, list: Vec<String>) {
         self.update_settings(|s| s.excludes = list);
         self.rescan_all();
@@ -892,7 +1173,25 @@ impl Engine {
             return false;
         }
         let ext = String::from_utf8_lossy(ext_of(name.as_bytes())).to_string();
-        content::extract::is_content_ext(&ext)
+        if content::extract::is_content_ext(&ext) {
+            return true;
+        }
+        // 그림: 판독을 켰고, 아이콘 크기보다 크고 사진 원본보다 작은 것
+        st.ocr && ocr::is_image_ext(&ext) && (ocr::MIN_IMAGE_BYTES..=ocr::MAX_IMAGE_BYTES).contains(&size)
+    }
+
+    /// 판독 일감 우선순위: 보통 문서보다 늘 뒤, 그 안에서는 최근 것부터
+    fn ocr_priority(flags: u16, mtime: u32) -> u64 {
+        let mut p = mtime as u64 / 4;
+        if flags & fl::USERDOC != 0 {
+            p += 1 << 28;
+        }
+        p
+    }
+
+    fn ocr_wanted(&self) -> bool {
+        let st = self.settings.read();
+        st.content_index && st.ocr
     }
 
     fn priority(flags: u16, mtime: u32) -> u64 {
@@ -904,9 +1203,16 @@ impl Engine {
     }
 
     fn enqueue(&self, path: String, pri: u64, delay: u64) {
+        self.enqueue_job(path, pri, delay, false);
+    }
+
+    fn enqueue_job(&self, path: String, pri: u64, delay: u64, ocr: bool) {
         let mut q = self.queue.lock();
         if q.1.insert(path.clone()) {
-            q.0.push(QItem { pri, path, ready_at: now_secs() + delay });
+            q.0.push(QItem { pri, path, ready_at: now_secs() + delay, ocr });
+            if ocr {
+                self.cstats.ocr_pending.fetch_add(1, Ordering::Relaxed);
+            }
             self.queue_cv.notify_one();
         }
     }
@@ -957,6 +1263,9 @@ impl Engine {
         for it in items {
             if scan::norm_lower(&it.path).starts_with(&rl) {
                 q.1.remove(&it.path);
+                if it.ocr {
+                    self.cstats.ocr_pending.fetch_sub(1, Ordering::Relaxed);
+                }
             } else {
                 keep.push(it);
             }
@@ -976,6 +1285,9 @@ impl Engine {
         };
         let mut present: HashSet<String> = HashSet::new();
         let mut todo = Vec::new();
+        let mut ocr_todo = Vec::new();
+        let ocr_on = self.ocr_wanted();
+        let engine_ok = self.cstats.ocr_lang.lock().as_ref().map(|l| !l.is_empty()).unwrap_or(false);
         {
             let g = slot.seg.read();
             for i in 1..g.len() as u32 {
@@ -985,7 +1297,7 @@ impl Engine {
                 }
                 let name = g.name_str(i);
                 let ext = String::from_utf8_lossy(ext_of(name.as_bytes())).to_string();
-                if !content::extract::is_content_ext(&ext) {
+                if !content::extract::is_content_ext(&ext) && !ocr::is_image_ext(&ext) {
                     continue;
                 }
                 let p = g.path_of(i);
@@ -993,7 +1305,12 @@ impl Engine {
                 let mt = g.mtime[i as usize];
                 if self.content_allowed(slot, &p, size, f) {
                     match known.get(&p) {
-                        Some((s, t, _)) if *s == size && *t == mt => {}
+                        Some((s, t, _, sr)) if *s == size && *t == mt => {
+                            // 판독을 기다리는 것 · 판독 언어가 새로 생겨 다시 판독할 것
+                            if ocr_on && (*sr == src::OCR_WAIT || (*sr == src::OCR_NOENGINE && engine_ok)) {
+                                ocr_todo.push((p.clone(), Self::ocr_priority(f, mt)));
+                            }
+                        }
                         _ => todo.push((p.clone(), Self::priority(f, mt))),
                     }
                 }
@@ -1011,6 +1328,9 @@ impl Engine {
         }
         for (p, pri) in todo {
             self.enqueue(p, pri, 0);
+        }
+        for (p, pri) in ocr_todo {
+            self.enqueue_job(p, pri, 0, true);
         }
         self.repaint();
     }
@@ -1034,6 +1354,9 @@ impl Engine {
                             if top.ready_at <= now_secs() {
                                 let it = q.0.pop().unwrap();
                                 q.1.remove(&it.path);
+                                if it.ocr {
+                                    self.cstats.ocr_pending.fetch_sub(1, Ordering::Relaxed);
+                                }
                                 break it;
                             }
                         }
@@ -1042,7 +1365,11 @@ impl Engine {
                 }
             };
             *self.cstats.current.lock() = item.path.clone();
-            self.index_one(&item.path, &mut worker);
+            if item.ocr && !self.ocr_wanted() {
+                self.cstats.current.lock().clear();
+                continue;
+            }
+            self.index_one(&item.path, item.ocr, &mut worker);
             self.cstats.current.lock().clear();
             if self.content_pending() % 20 == 0 {
                 self.repaint();
@@ -1050,7 +1377,7 @@ impl Engine {
         }
     }
 
-    fn index_one(&self, path: &str, worker: &mut Option<Worker>) {
+    fn index_one(&self, path: &str, ocr_job: bool, worker: &mut Option<Worker>) {
         let Some(e) = scan::stat_path(path) else {
             self.content_forget(path, false);
             return;
@@ -1059,35 +1386,46 @@ impl Engine {
             return;
         }
         let max = self.settings.read().content_max_mb as u64 * 1024 * 1024;
+        let mut job = Job::Text;
         {
             let guard = self.store_w.lock();
             let Some(s) = guard.as_ref() else { return };
-            if let Some((_, size, mtime, _st)) = s.lookup(path) {
+            if let Some((_, size, mtime, _st, sr)) = s.lookup(path) {
                 if size == e.size && mtime == e.mtime {
-                    return;
+                    // 그대로임: 판독 일감이고 판독을 기다리는 것만 판독
+                    if !(ocr_job && matches!(sr, src::OCR_WAIT | src::OCR_NOENGINE)) {
+                        return;
+                    }
+                    job = Job::Ocr;
                 }
             }
             if e.size > max {
-                let _ = s.put(path, e.size, e.mtime, content::ST_SKIPPED, "", "너무 큼");
+                let _ = s.put(path, e.size, e.mtime, content::ST_SKIPPED, "", "너무 큼", src::DOC);
                 return;
             }
             // 폴더를 옮기거나 이름을 바꾼 경우: 다시 뽑지 않고 경로만 바꿈
-            let name = path.rsplit(['\\', '/']).next().unwrap_or("");
-            if let Some((id, _old)) = s.find_moved(name, e.size, e.mtime) {
-                let _ = s.repath(id, path);
-                return;
+            if job == Job::Text {
+                let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+                if let Some((id, _old)) = s.find_moved(name, e.size, e.mtime) {
+                    let _ = s.repath(id, path);
+                    return;
+                }
             }
         }
-        // 크기에 따라 넉넉히 (1MB 당 1초 + 기본 40초)
-        let timeout = Duration::from_secs(40 + e.size / (1024 * 1024));
+        // 크기에 따라 넉넉히 (1MB 당 1초 + 기본 40초). 판독은 그림 90초, 스캔 PDF 10분
+        let timeout = match job {
+            Job::Text => Duration::from_secs(40 + e.size / (1024 * 1024)),
+            Job::Ocr if path.to_ascii_lowercase().ends_with(".pdf") => Duration::from_secs(600),
+            Job::Ocr => Duration::from_secs(90),
+        };
         let mut tries = 0;
         let result = loop {
             if worker.as_mut().map(|w| !w.alive()).unwrap_or(true) {
                 *worker = Worker::spawn().ok();
             }
             let Some(w) = worker.as_mut() else { break Err("작업 프로세스를 띄우지 못함".to_string()) };
-            match w.extract(path, timeout) {
-                Ok(t) => break Ok(t),
+            match w.run(job, path, timeout) {
+                Ok(o) => break Ok(o),
                 Err(WorkerError::Failed(m)) => break Err(m),
                 Err(WorkerError::Timeout) => {
                     *worker = None;
@@ -1104,20 +1442,49 @@ impl Engine {
         };
         let guard = self.store_w.lock();
         let Some(s) = guard.as_ref() else { return };
+        let st_of = |t: &str| if t.is_empty() { content::ST_EMPTY } else { content::ST_OK };
+        let mut want_ocr = false;
         match result {
-            Ok(t) if !t.is_empty() => {
-                let _ = s.put(path, e.size, e.mtime, content::ST_OK, &t, "");
-            }
-            Ok(_) => {
-                let _ = s.put(path, e.size, e.mtime, content::ST_EMPTY, "", "글자 없음");
+            Ok(o) => {
+                let (sr, note) = match o.kind {
+                    OutKind::Doc => (src::DOC, ""),
+                    OutKind::NeedOcr => {
+                        want_ocr = true;
+                        (src::OCR_WAIT, "판독 기다림")
+                    }
+                    OutKind::Ocr => {
+                        self.cstats.ocr_done.fetch_add(1, Ordering::Relaxed);
+                        (src::OCR, "")
+                    }
+                    OutKind::NoEngine => {
+                        *self.cstats.ocr_lang.lock() = Some(String::new());
+                        (src::OCR_NOENGINE, ocr::no_engine_msg())
+                    }
+                    OutKind::OcrFailed => (src::OCR_FAIL, "판독 실패"),
+                };
+                let note = if o.text.is_empty() && note.is_empty() { "글자 없음" } else { note };
+                let _ = s.put(path, e.size, e.mtime, st_of(&o.text), &o.text, note, sr);
             }
             Err(m) => {
-                self.cstats.failed.fetch_add(1, Ordering::Relaxed);
-                let _ = s.put(path, e.size, e.mtime, content::ST_FAILED, "", &m);
+                if job == Job::Text {
+                    self.cstats.failed.fetch_add(1, Ordering::Relaxed);
+                    let _ = s.put(path, e.size, e.mtime, content::ST_FAILED, "", &m, src::DOC);
+                } else {
+                    // 판독만 실패: 문서 글자는 그대로 두고 다시 판독하지 않게 표시
+                    let text = s.text_of(path).unwrap_or_default();
+                    let _ = s.put(path, e.size, e.mtime, st_of(&text), &text, &m, src::OCR_FAIL);
+                }
             }
         }
         self.cstats.done_now.fetch_add(1, Ordering::Relaxed);
         self.cstats.docs.store(s.count_ok(), Ordering::Relaxed);
+        drop(guard);
+        if want_ocr && self.ocr_wanted() {
+            let no_engine = self.cstats.ocr_lang.lock().as_ref().map(|l| l.is_empty()).unwrap_or(false);
+            if !no_engine {
+                self.enqueue_job(path.to_string(), Self::ocr_priority(0, e.mtime), 1, true);
+            }
+        }
     }
 
     #[allow(dead_code)] // 다음 판: 본문 미리 보기
@@ -1230,6 +1597,48 @@ impl Engine {
             res.ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.publish(res);
         }
+    }
+
+    /// 바로 답하는 검색 (깃털 탐색기 통로용) — 관련도 순, 설정의 '시스템 파일 보이기'를 따름
+    pub fn query_sync(&self, text: &str, phrase: bool, content: bool) -> SearchRes {
+        let t0 = Instant::now();
+        let q = Query::parse(text, phrase);
+        let now = now_secs() as u32;
+        let filter = Filter { show_system: self.settings.read().show_system, ..Default::default() };
+        let mut res = SearchRes {
+            text: text.to_string(),
+            sort: SortBy::Relevance,
+            filter: filter.clone(),
+            changes: self.changes.load(Ordering::Relaxed),
+            content_on: content,
+            phrase,
+            ..Default::default()
+        };
+        if q.is_empty() {
+            res.content_done = true;
+            return res;
+        }
+        {
+            let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
+            let guards: Vec<_> = slots.iter().map(|s| (s.id, s.seg.read())).collect();
+            let segs: Vec<(u16, &Segment)> = guards.iter().map(|(id, g)| (*id, &**g)).collect();
+            res.hits = search::search_names(&segs, &q, &filter, now, None);
+            res.name_count = res.hits.len();
+            let lookup = |id: u16| segs.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
+            search::sort_hits(&mut res.hits, SortBy::Relevance, &lookup);
+        }
+        if content && !q.content_terms.is_empty() {
+            let cancel = AtomicBool::new(false);
+            let (chits, truncated) = match self.store_r.lock().as_ref() {
+                Some(s) => s.search(&q.content_terms, 400, Duration::from_millis(1500), &cancel),
+                None => (Vec::new(), false),
+            };
+            self.merge_content(&mut res, chits, &q, now);
+            res.content_truncated = truncated;
+        }
+        res.content_done = true;
+        res.ms = t0.elapsed().as_secs_f32() * 1000.0;
+        res
     }
 
     /// 내용 결과를 이름 결과에 합침 (같은 파일이면 '제목·내용 모두')

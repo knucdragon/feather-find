@@ -136,6 +136,16 @@ pub fn set_hotkey(on: bool) {
     }
 }
 
+/// 다른 스레드에서: 알림 영역 창을 거쳐 화면 스레드가 창을 띄우게 함
+pub fn request_show() {
+    let t = TRAY.load(Ordering::SeqCst);
+    if t != 0 {
+        unsafe {
+            PostMessageW(t as HWND, WM_SHOW, 0, 0);
+        }
+    }
+}
+
 pub fn show_main() {
     let h = MAIN.load(Ordering::SeqCst) as HWND;
     if h.is_null() {

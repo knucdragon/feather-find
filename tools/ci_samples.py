@@ -20,6 +20,18 @@ open(os.path.join(out, 'lab_seed 메모.txt'), 'w', encoding='utf-8').write('순
 font = r'C:\Windows\Fonts\malgun.ttf' if os.name == 'nt' else '/usr/share/fonts/truetype/nanum/NanumGothic.ttf'
 pdf = FPDF(); pdf.add_page(); pdf.add_font('K', fname=font); pdf.set_font('K', size=12)
 pdf.multi_cell(0, 8, '창업도약패키지 신청서\nSEED LAB 멘토 기관 운영계획'); pdf.output(os.path.join(out, '신청서.pdf'))
+# 글자 판독 시험: 글자를 그린 그림, 그 그림만 든 스캔 PDF, 깃털 캡처처럼 판독 결과를 넣어 둔 PNG
+from PIL import Image, ImageDraw, ImageFont
+from PIL.PngImagePlugin import PngInfo
+im = Image.new('RGB', (1600, 700), 'white'); dr = ImageDraw.Draw(im)
+f1 = ImageFont.truetype(font, 64); f2 = ImageFont.truetype(font, 56)
+dr.text((60, 80), '스캔 문서 판독 시험', fill='black', font=f1)
+dr.text((60, 260), 'SEED LAB OCR CHECK 2026', fill='black', font=f2)
+dr.text((60, 440), '창업기획자 운영계획 검토', fill='black', font=f2)
+im.save(os.path.join(out, '판독시험.png'))
+pdf2 = FPDF(); pdf2.add_page(); pdf2.image(os.path.join(out, '판독시험.png'), x=10, y=20, w=190); pdf2.output(os.path.join(out, '스캔본.pdf'))
+meta = PngInfo(); meta.add_itxt('FeatherX:OCR', '{"v":1,"lang":"ko","w":[[1,1,9,9,0,"운영"],[10,1,19,9,0,"계획"],[1,20,9,29,1,"SEED"]]}')
+Image.new('RGB', (300, 200), (240, 240, 240)).save(os.path.join(out, '캡처 기록.png'), pnginfo=meta)
 try:
     urllib.request.urlretrieve('https://raw.githubusercontent.com/hahnlee/hwp.js/main/packages/parser/src/__tests__/data/basicsReport.hwp', os.path.join(out, '보고서 예제.hwp'))
 except Exception as e:

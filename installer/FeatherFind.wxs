@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 깃털 찾기 설치 파일 (사용자별 설치, 관리자 권한 불필요) — GitHub Actions 윈도 서버에서 WiX 5 로 만듦 -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="깃털 찾기" Manufacturer="깃털x" Version="$(var.Version)"
+           UpgradeCode="7C3E1A54-2B8F-4D6E-9A11-F1ED0F11D001" Scope="perUser" Language="1042" Codepage="949">
+    <SummaryInformation Description="깃털 찾기 설치" Manufacturer="깃털x" Codepage="949" />
+    <MajorUpgrade DowngradeErrorMessage="더 새로운 깃털 찾기가 이미 설치되어 있습니다." Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.SrcDir)\assets\icon\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="FeatherFind">
+          <Directory Id="LicDir" Name="licenses" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="AppFiles">
+      <Component Id="MainExe" Directory="INSTALLFOLDER" Guid="3B9F0E21-6C4A-4F7D-8E52-0A1F1D2C3B01">
+        <File Id="MainExeFile" Source="$(var.BinDir)\FeatherFind.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\FeatherFind" Name="Version" Type="string" Value="$(var.Version)" KeyPath="yes" />
+        <RemoveFolder Id="RmInstall" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+      <Component Id="Licenses" Directory="LicDir" Guid="3B9F0E21-6C4A-4F7D-8E52-0A1F1D2C3B02">
+        <File Id="LicPretendard" Name="Pretendard-LICENSE.txt" Source="$(var.SrcDir)\assets\fonts\Pretendard-LICENSE.txt" KeyPath="no" />
+        <File Id="LicPaperlogy" Name="Paperlogy-LICENSE.txt" Source="$(var.SrcDir)\assets\fonts\Paperlogy-LICENSE.txt" KeyPath="no" />
+        <File Id="LicTossface" Name="Tossface-LICENSE.txt" Source="$(var.SrcDir)\assets\tossface\LICENSE.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\FeatherFind" Name="Licenses" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RmLic" Directory="LicDir" On="uninstall" />
+      </Component>
+      <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="3B9F0E21-6C4A-4F7D-8E52-0A1F1D2C3B03">
+        <Shortcut Id="StartMenuShortcut" Name="깃털 찾기" Description="PC 파일 이름·문서 내용 검색"
+                  Target="[INSTALLFOLDER]FeatherFind.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\FeatherFind" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ProgramsDirCleanup" Directory="ProgramsDir" Guid="3B9F0E21-6C4A-4F7D-8E52-0A1F1D2C3B04">
+        <RegistryValue Root="HKCU" Key="Software\FeatherFind" Name="ProgramsDir" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RmPrograms" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="깃털 찾기" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+
+    <!-- 지울 때: 떠 있는 프로그램을 끄고 시작 프로그램 등록·색인 파일 정리. 업그레이드 때는 끄기만 -->
+    <CustomAction Id="Cleanup" FileRef="MainExeFile" ExeCommand="--cleanup" Execute="immediate" Return="ignore" />
+    <CustomAction Id="QuitOld" FileRef="MainExeFile" ExeCommand="--quit" Execute="immediate" Return="ignore" />
+    <!-- 설치를 마치면 바로 띄움 (처음 설치는 첫 화면, 업데이트는 알림 영역에 조용히) -->
+    <CustomAction Id="LaunchFirst" FileRef="MainExeFile" ExeCommand="" Execute="immediate" Return="asyncNoWait" />
+    <CustomAction Id="LaunchUpdate" FileRef="MainExeFile" ExeCommand="--background" Execute="immediate" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="Cleanup" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="QuitOld" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
+      <Custom Action="LaunchFirst" After="InstallFinalize" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE" />
+      <Custom Action="LaunchUpdate" After="InstallFinalize" Condition="NOT Installed AND WIX_UPGRADE_DETECTED AND NOT REMOVE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

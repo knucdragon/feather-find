@@ -17,19 +17,17 @@ jobs:
       - name: 도구 설치
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wixl msitools
-          pip install --quiet olefile
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
       - name: 빌드
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --target x86_64-pc-windows-gnu
-      - name: MSI 만들기
+      - name: 모으기
         run: |
           mkdir -p dist
           cp target/x86_64-pc-windows-gnu/release/FeatherFind.exe dist/
-          python3 installer/build_msi.py dist/FeatherFind.exe dist/FeatherFind.msi
           sha256sum dist/*
       - uses: actions/upload-artifact@v4
         with:
@@ -49,10 +47,22 @@ jobs:
           name: win-build
           path: dist
       - name: 준비
+        id: ver
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force logs | Out-Null
           python -m pip install --quiet python-docx openpyxl python-pptx fpdf2
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: MSI 만들기 (WiX 5)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix build installer/FeatherFind.wxs -arch x64 `
+            -d "Version=${{ steps.ver.outputs.version }}" -d "SrcDir=$PWD" -d "BinDir=$PWD/dist" `
+            -o "dist/FeatherFind.msi"
+          if ($LASTEXITCODE -ne 0) { throw "MSI 만들기 실패" }
 
       - name: 단위 시험 (윈도에서 직접 빌드)
         shell: pwsh
@@ -87,8 +97,9 @@ jobs:
             throw "앱 및 기능에 '깃털 찾기'가 없음 (한글 이름 확인)"
           }
           Write-Host "앱 및 기능: $($arp.DisplayName) $($arp.DisplayVersion) / $($arp.Publisher)"
-          $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "*.lnk" | Where-Object { $_.Name -like '깃털*' }
-          Write-Host "시작 메뉴: $($lnk.Name)"
+          $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "*.lnk" | Where-Object { $_.Name -eq '깃털 찾기.lnk' }
+          if (-not $lnk) { Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" | Out-String | Write-Host; throw "시작 메뉴 바로 가기 '깃털 찾기'가 없음" }
+          if ($arp.DisplayVersion -ne "${{ steps.ver.outputs.version }}") { throw "앱 및 기능 버전이 맞지 않음: $($arp.DisplayVersion)" }
           Start-Sleep -Seconds 15
           $running = Get-Process FeatherFind -ErrorAction SilentlyContinue
           Write-Host "설치 뒤 자동 실행: $([bool]$running)"
@@ -112,6 +123,25 @@ jobs:
           if ($run) { throw "지운 뒤에도 시작 프로그램 등록이 남음" }
           Write-Host "설치·실행·지우기 시험 통과"
           $global:LASTEXITCODE = 0
+
+      - name: 설치 파일 올리기 (release 브랜치)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $d = Join-Path $env:RUNNER_TEMP "rel"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item dist/FeatherFind.msi "$d/FeatherFind-$v.msi"
+          Copy-Item dist/FeatherFind.exe "$d/FeatherFind-$v.exe"
+          $h = (Get-FileHash "$d/FeatherFind-$v.msi" -Algorithm SHA256).Hash.ToLower()
+          $n = (Get-Item "$d/FeatherFind-$v.msi").Length
+          "{`"version`":`"$v`",`"msi`":`"FeatherFind-$v.msi`",`"size`":$n,`"sha256`":`"$h`",`"commit`":`"${{ github.sha }}`"}" | Out-File "$d/latest.json" -Encoding utf8NoBOM
+          Set-Location $d
+          git init -q -b release
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "깃털 찾기 $v (시험 통과)"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" release
 
       - name: 기록 올리기 (ci-logs 브랜치)
         if: always()

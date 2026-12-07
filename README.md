@@ -32,11 +32,13 @@
 | `src/ui/` | egui 화면 (테마·토스페이스 아이콘·날짜 형식) |
 | `src/win.rs` | 한 번만 실행, 알림 영역, 전역 단축키 |
 | `src/selftest.rs` | CI 자동 시험 (`--selftest <폴더>`) |
-| `installer/` | wixl MSI (사용자별 설치, 한글 이름은 CP949로 바꿔 넣음) |
+| `installer/` | WiX 5 MSI (사용자별 설치, 코드 페이지 949) |
 
 ## 빌드
-- CI: main 에 올리면 GitHub Actions 가 리눅스에서 윈도용 실행 파일·MSI 를 만들고, 윈도 서버에서 단위 시험·자동 시험·설치/지우기 시험을 돌림. 기록은 `ci-logs` 브랜치
-- 로컬(리눅스): `./build_win.sh` → `python3 installer/build_msi.py target-win/x86_64-pc-windows-gnu/release/FeatherFind.exe dist/FeatherFind-<버전>.msi`
+- CI: main 에 올리면 GitHub Actions 가 리눅스에서 윈도용 실행 파일(아이콘·버전 정보 포함)을 만들고, 윈도 서버에서 WiX 5 로 MSI 를 만든 뒤 단위 시험·자동 시험·설치/실행/지우기 시험을 돌림
+  - 기록: `ci-logs` 브랜치 · 시험을 통과한 설치 파일: `release` 브랜치 (`FeatherFind-<버전>.msi`, `latest.json`)
+  - 버전은 `Cargo.toml` 의 version
+- 로컬(리눅스): `./build_win.sh` (실행 파일만)
 - 시험: `cargo test --release`, 100만 개 속도 `cargo test --release bench_million -- --nocapture --ignored`
 
 ## 데이터

@@ -153,6 +153,8 @@ pub fn run(args: &[String]) -> i32 {
         };
         let o = run(w, Job::Text, "캡처 기록.png", 30);
         check(o.map(|o| o.kind == OutKind::Ocr && o.text.contains("운영 계획")).unwrap_or(false), "깃털 캡처가 남긴 판독 결과 읽기");
+        let cap = content::ocr::capture_data(std::path::Path::new(&scan::join(dir, "캡처 기록.png")));
+        check(cap.map(|c| c.words.len() == 3 && c.from_capture && c.app == "chrome").unwrap_or(false), "깃털 캡처 낱말 자리·출처 읽기 (미리보기 형광펜)");
         let o = run(w, Job::Text, "판독시험.png", 30);
         check(o.map(|o| o.kind == OutKind::NeedOcr).unwrap_or(false), "그림은 판독 기다림으로");
         let o = run(w, Job::Text, "스캔본.pdf", 30);
@@ -168,6 +170,11 @@ pub fn run(args: &[String]) -> i32 {
             if lang.as_deref().map(|l| l.starts_with("ko")).unwrap_or(false) {
                 check(t.contains("판독") || t.contains("시험") || t.contains("문서"), "한글 그림 글자 판독");
             }
+            let o = run(w, Job::Ocr, "작은 판독.png", 90);
+            let ws = o.and_then(|o| o.words).map(|j| content::ocr::parse_words(&j)).unwrap_or_default();
+            println!("  낱말 자리: {:?}", ws.iter().take(3).map(|w| (w.text.as_str(), w.l, w.t, w.r, w.b)).collect::<Vec<_>>());
+            let seed = ws.iter().find(|w| w.text.to_uppercase().contains("SEED"));
+            check(seed.map(|w| w.l > 10.0 && w.l < 120.0 && w.t > 60.0 && w.t < 160.0 && w.r < 450.0).unwrap_or(false), "판독 낱말 자리를 원본 좌표로 (키워서 판독한 그림)");
             let o = run(w, Job::Ocr, "스캔본.pdf", 180);
             let t = o.map(|o| norm(&o.text)).unwrap_or_default();
             check(t.contains("SEEDLAB") || t.contains("OCRCHECK"), "스캔 PDF 판독");

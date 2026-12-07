@@ -66,14 +66,20 @@ impl Worker {
         if writeln!(self.stdin, "{kind}\t{budget}\t{path}").and_then(|_| self.stdin.flush()).is_err() {
             return Err(WorkerError::Dead);
         }
-        match self.rx.recv_timeout(timeout) {
-            Ok((b'E', e)) => Err(WorkerError::Failed(e)),
-            Ok((tag, t)) => Ok(Out { kind: OutKind::from(tag), text: t }),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                let _ = self.child.kill();
-                Err(WorkerError::Timeout)
+        let deadline = std::time::Instant::now() + timeout;
+        let mut words = None;
+        loop {
+            match self.rx.recv_deadline(deadline) {
+                // 낱말 자리는 결과 앞에 따로 옴
+                Ok((b'W', w)) => words = Some(w),
+                Ok((b'E', e)) => return Err(WorkerError::Failed(e)),
+                Ok((tag, t)) => return Ok(Out { kind: OutKind::from(tag), text: t, words }),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    return Err(WorkerError::Timeout);
+                }
+                Err(_) => return Err(WorkerError::Dead),
             }
-            Err(_) => Err(WorkerError::Dead),
         }
     }
 
@@ -135,6 +141,8 @@ impl OutKind {
 pub struct Out {
     pub kind: OutKind,
     pub text: String,
+    /// 그림 판독일 때 낱말 자리 (결과 미리보기의 형광펜용 JSON)
+    pub words: Option<String>,
 }
 
 #[derive(Debug)]
@@ -162,14 +170,22 @@ pub fn serve() {
         };
         let path = std::path::Path::new(path);
         let r = if kind == "O" { ocr_job(path, Duration::from_secs(budget)) } else { text_job(path) };
-        let (tag, body) = match r {
-            Ok(o) => (o.kind.tag(), o.text),
-            Err(e) => (b'E', e),
+        let (tag, body, words) = match r {
+            Ok(o) => (o.kind.tag(), o.text, o.words),
+            Err(e) => (b'E', e, None),
         };
-        let mut head = [0u8; 5];
-        head[0] = tag;
-        head[1..5].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        if out.write_all(&head).and_then(|_| out.write_all(body.as_bytes())).and_then(|_| out.flush()).is_err() {
+        let mut send = |tag: u8, body: &str| {
+            let mut head = [0u8; 5];
+            head[0] = tag;
+            head[1..5].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            out.write_all(&head).and_then(|_| out.write_all(body.as_bytes())).and_then(|_| out.flush())
+        };
+        if let Some(w) = words {
+            if send(b'W', &w).is_err() {
+                break;
+            }
+        }
+        if send(tag, &body).is_err() {
             break;
         }
     }
@@ -189,7 +205,7 @@ fn text_job(path: &std::path::Path) -> Result<Out, String> {
     let ext = ext_of(path);
     if ocr::is_image_ext(&ext) {
         if let Some(t) = ocr::embedded(path) {
-            return Ok(Out { kind: OutKind::Ocr, text: tidy(&t) });
+            return Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words: None });
         }
         if let Ok(md) = std::fs::metadata(path) {
             let mt = md
@@ -199,32 +215,32 @@ fn text_job(path: &std::path::Path) -> Result<Out, String> {
                 .map(|d| d.as_secs() as u32)
                 .unwrap_or(0);
             if let Some(t) = ocr::from_shared_index(&path.to_string_lossy(), md.len(), mt) {
-                return Ok(Out { kind: OutKind::Ocr, text: tidy(&t) });
+                return Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words: None });
             }
         }
-        return Ok(Out { kind: OutKind::NeedOcr, text: String::new() });
+        return Ok(Out { kind: OutKind::NeedOcr, text: String::new(), words: None });
     }
     if ext == "pdf" {
         let pages = super::pdf::extract_pages(path)?;
         let text = tidy(&pages.join("\n"));
         let kind = if ocr::pdf_is_scanned(&pages) { OutKind::NeedOcr } else { OutKind::Doc };
-        return Ok(Out { kind, text });
+        return Ok(Out { kind, text, words: None });
     }
-    super::extract::extract(path).map(|text| Out { kind: OutKind::Doc, text })
+    super::extract::extract(path).map(|text| Out { kind: OutKind::Doc, text, words: None })
 }
 
 /// 판독: 그림 한 장, 또는 스캔 PDF의 글자 없는 쪽
 fn ocr_job(path: &std::path::Path, budget: Duration) -> Result<Out, String> {
     use super::ocr;
     let is_pdf = ext_of(path) == "pdf";
-    let r = if is_pdf { ocr::pdf(path, budget) } else { ocr::image(path) };
+    let r = if is_pdf { ocr::pdf(path, budget).map(|t| (t, None)) } else { ocr::image(path) };
     match r {
-        Ok(t) => Ok(Out { kind: OutKind::Ocr, text: tidy(&t) }),
+        Ok((t, words)) => Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words }),
         Err(e) => {
             // 판독을 못 해도 PDF는 문서 글자는 남김
             let doc = if is_pdf { super::pdf::extract(path).map(|t| tidy(&t)).unwrap_or_default() } else { String::new() };
             let kind = if e == ocr::no_engine_msg() { OutKind::NoEngine } else { OutKind::OcrFailed };
-            Ok(Out { kind, text: doc })
+            Ok(Out { kind, text: doc, words: None })
         }
     }
 }

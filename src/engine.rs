@@ -1464,6 +1464,9 @@ impl Engine {
                 };
                 let note = if o.text.is_empty() && note.is_empty() { "글자 없음" } else { note };
                 let _ = s.put(path, e.size, e.mtime, st_of(&o.text), &o.text, note, sr);
+                if let Some(w) = &o.words {
+                    let _ = s.put_boxes(path, w);
+                }
             }
             Err(m) => {
                 if job == Job::Text {

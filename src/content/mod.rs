@@ -260,6 +260,18 @@ pub fn verify(text: &str, terms: &[Vec<u8>]) -> Option<(u32, String, Vec<(usize,
     Some((count, snippet, marks))
 }
 
+/// 깃털파인더가 판독한 그림의 낱말 자리 (JSON, 기록한 크기, 기록한 고친 시각) — 미리보기 스레드가 따로 연 연결로 읽음
+pub fn boxes_of(conn: &Connection, path: &str) -> Option<(String, u64, u32)> {
+    let (z, size, mtime): (Vec<u8>, i64, i64) = conn
+        .query_row("SELECT b.z, d.size, d.mtime FROM boxes b JOIN docs d ON d.id = b.id WHERE d.path = ?1", [path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+        .ok()??;
+    let raw = lz4_flex::decompress_size_prepended(&z).ok()?;
+    Some((String::from_utf8(raw).ok()?, size as u64, mtime as u32))
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Store> {
         let conn = Connection::open(path)?;
@@ -298,6 +310,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS docs_mtime ON docs(mtime);
              CREATE INDEX IF NOT EXISTS docs_name ON docs(name, size, mtime);
              CREATE TABLE IF NOT EXISTS body(id INTEGER PRIMARY KEY, z BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS boxes(id INTEGER PRIMARY KEY, z BLOB NOT NULL);
              CREATE VIRTUAL TABLE IF NOT EXISTS grams USING fts5(t, content='', contentless_delete=1, detail=none, tokenize='ascii');",
         )?;
         Ok(Store { conn })
@@ -370,6 +383,7 @@ impl Store {
     fn remove_id(&self, id: i64) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM grams WHERE rowid = ?1", [id])?;
         self.conn.execute("DELETE FROM body WHERE id = ?1", [id])?;
+        self.conn.execute("DELETE FROM boxes WHERE id = ?1", [id])?;
         self.conn.execute("DELETE FROM docs WHERE id = ?1", [id])?;
         Ok(())
     }
@@ -414,6 +428,7 @@ impl Store {
             Some((id, ..)) => {
                 self.conn.execute("DELETE FROM grams WHERE rowid = ?1", [id])?;
                 self.conn.execute("DELETE FROM body WHERE id = ?1", [id])?;
+                self.conn.execute("DELETE FROM boxes WHERE id = ?1", [id])?;
                 self.conn.execute(
                     "UPDATE docs SET name=?1, size=?2, mtime=?3, status=?4, chars=?5, note=?6, src=?7 WHERE id=?8",
                     params![name, size as i64, mtime as i64, status, text.chars().count() as i64, note, src as i64, id],
@@ -434,6 +449,15 @@ impl Store {
             self.conn.execute("INSERT INTO grams(rowid, t) VALUES (?1, ?2)", params![id, grams_of(text)])?;
         }
         tx.commit()
+    }
+
+    /// 판독한 그림의 낱말 자리 저장 (put 다음에 부름)
+    pub fn put_boxes(&self, path: &str, json: &str) -> rusqlite::Result<()> {
+        if let Some((id, ..)) = self.lookup(path) {
+            let z = lz4_flex::compress_prepend_size(json.as_bytes());
+            self.conn.execute("INSERT OR REPLACE INTO boxes(id, z) VALUES (?1, ?2)", params![id, z])?;
+        }
+        Ok(())
     }
 
     pub fn text_of(&self, path: &str) -> Option<String> {
@@ -546,6 +570,14 @@ mod tests {
         assert_eq!(s.lookup(&p2).map(|x| x.4), Some(src::OCR));
         let (hits, _) = s.search(&["운영계획".into()], 10, Duration::from_secs(2), &cancel);
         assert_eq!(hits.len(), 1);
+        // 판독한 그림의 낱말 자리: 따로 연 연결로 읽고, 다시 넣으면 지워짐
+        let w = r#"{"v":1,"lang":"ko","w":[[1,2,3,4,0,"seed"]]}"#;
+        s.put_boxes(&p2, w).unwrap();
+        let ro = Connection::open(&db).unwrap();
+        assert_eq!(boxes_of(&ro, &p2), Some((w.to_string(), 20, 200)));
+        assert!(boxes_of(&ro, &p1).is_none());
+        s.put(&p2, 21, 201, ST_OK, "seed lab", "", src::OCR).unwrap();
+        assert!(boxes_of(&ro, &p2).is_none());
         // 다시 넣기 (바뀜)
         s.put(&p1, 11, 101, ST_OK, "완전히 다른 내용", "", src::DOC).unwrap();
         let (hits, _) = s.search(&["운영계획".into()], 10, Duration::from_secs(2), &cancel);

@@ -3,6 +3,7 @@
 pub mod fmt;
 pub mod icons;
 pub mod theme;
+pub mod thumbs;
 
 use crate::content::ContentHit;
 use crate::engine::{Engine, SearchReq, SearchRes, Slot, SlotState};
@@ -21,6 +22,8 @@ use theme::Pal;
 
 const CARD_H: f32 = 86.0;
 const ROW_H: f32 = 30.0;
+/// 그림 결과 미리보기 너비
+const THUMB_W: f32 = 116.0;
 const TITLE_H: f32 = 60.0;
 const TOOLS_H: f32 = 46.0;
 const STATUS_H: f32 = 30.0;
@@ -109,6 +112,8 @@ pub struct App {
     scroll_to_sel: bool,
     page: Page,
     icons: Icons,
+    /// 그림 결과 미리보기 (형광펜)
+    thumbs: thumbs::Thumbs,
     pal: Pal,
     theme: Theme,
     res: Option<Arc<SearchRes>>,
@@ -143,6 +148,10 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             eng.set_repaint(Arc::new(move || ctx.request_repaint()));
         }
+        let thumbs = {
+            let ctx = cc.egui_ctx.clone();
+            thumbs::Thumbs::new(Arc::new(move || ctx.request_repaint()), Some(eng.dir.join("content.db")))
+        };
         #[cfg(windows)]
         crate::win::attach(cc, &st);
         App {
@@ -165,6 +174,7 @@ impl App {
             scroll_to_sel: false,
             page: if st.first_run_done { Page::Search } else { Page::Welcome },
             icons: Icons::new(),
+            thumbs,
             pal,
             theme: st.theme,
             res: None,
@@ -915,7 +925,14 @@ impl App {
         let icon = icons::for_file(&row.name, is_dir);
         self.icons.paint(ui, icon, Rect::from_min_size(inner.min + Vec2::new(16.0, 14.0), Vec2::splat(30.0)));
         let x0 = inner.left() + 62.0;
-        let maxw = inner.right() - x0 - 16.0;
+        let c = self.content_of(h).cloned();
+        // 그림 속 글자로 찾은 그림: 오른쪽에 작은 그림 + 형광펜
+        let thumb = !recent
+            && c.as_ref().map(|c| c.src == crate::content::src::OCR).unwrap_or(false)
+            && thumbs::can_preview(&row.name)
+            && inner.width() > 520.0;
+        let right = if thumb { inner.right() - 16.0 - THUMB_W - 12.0 } else { inner.right() - 16.0 };
+        let maxw = right - x0;
         // 1줄: 이름 + 맞은 곳 표시
         let marks = if recent { Vec::new() } else { self.name_marks(&row.name) };
         let name_job = marked_job(&row.name, &marks, theme::bold(15.5), theme::bold(15.5), p.text, p.accent, None, maxw - 120.0);
@@ -923,7 +940,6 @@ impl App {
         let ny = inner.top() + 10.0;
         ui.painter().galley(egui::pos2(x0, ny), ng.clone(), p.text);
         let mut bx = x0 + ng.size().x + 10.0;
-        let c = self.content_of(h).cloned();
         if !recent {
             let both = h.m & M_NAME != 0 && h.m & M_CONTENT != 0;
             let ocr = c.as_ref().map(|c| c.src == crate::content::src::OCR).unwrap_or(false);
@@ -953,13 +969,20 @@ impl App {
         let py = inner.top() + 36.0;
         ui.painter().galley(egui::pos2(x0, py), pg, p.text3);
         if let Some(c) = &c {
-            ui.painter().galley(egui::pos2(inner.right() - 16.0 - mg.size().x, py + 1.0), mg, p.text3);
+            ui.painter().galley(egui::pos2(right - mg.size().x, py + 1.0), mg, p.text3);
             // 3줄: 앞뒤 문장
             let job = marked_job(&c.snippet, &c.marks, theme::body(13.0), theme::bold(13.0), p.text2, p.text, Some(p.mark_bg), maxw);
             let sg = ui.painter().layout_job(job);
             ui.painter().galley(egui::pos2(x0, inner.top() + 57.0), sg, p.text2);
         } else {
             ui.painter().galley(egui::pos2(x0, inner.top() + 58.0), mg, p.text3);
+        }
+        if thumb {
+            if let Some(c) = &c {
+                let tr = Rect::from_min_max(egui::pos2(inner.right() - 12.0 - THUMB_W, inner.top() + 7.0), egui::pos2(inner.right() - 12.0, inner.bottom() - 7.0));
+                let needles = thumbs::needles_from(&c.snippet, &c.marks);
+                self.thumbs.paint(ui, &c.path, tr, &needles, &p);
+            }
         }
         self.row_interact(ui, resp, i, &row);
     }
@@ -1033,9 +1056,15 @@ impl App {
             ""
         };
         ui.painter().text(egui::pos2(x + 10.0, cy), Align2::LEFT_CENTER, m, theme::body(12.0), if h.m & M_CONTENT != 0 { p.ok } else { p.text3 });
-        let resp = if let Some(c) = self.content_of(h) {
-            let tip = c.snippet.clone();
-            resp.on_hover_text(tip)
+        let resp = if let Some(c) = self.content_of(h).cloned() {
+            if ocr && thumbs::can_preview(&row.name) {
+                // 그림 속 글자로 찾은 그림: 큰 미리보기 + 형광펜
+                let needles = thumbs::needles_from(&c.snippet, &c.marks);
+                let ctx = ui.ctx().clone();
+                self.thumbs.hover(&ctx, resp, &c.path, &needles, &p, Some(c.snippet.clone()))
+            } else {
+                resp.on_hover_text(c.snippet.clone())
+            }
         } else {
             resp
         };

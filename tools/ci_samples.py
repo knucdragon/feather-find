@@ -29,8 +29,12 @@ dr.text((60, 80), '스캔 문서 판독 시험', fill='black', font=f1)
 dr.text((60, 260), 'SEED LAB OCR CHECK 2026', fill='black', font=f2)
 dr.text((60, 440), '창업기획자 운영계획 검토', fill='black', font=f2)
 im.save(os.path.join(out, '판독시험.png'))
+# 작은 그림: 판독할 때 두 배로 키움 → 낱말 자리를 원본 좌표로 되돌리는지 확인
+im3 = Image.new('RGB', (700, 300), 'white'); ImageDraw.Draw(im3).text((40, 100), 'SEED LAB 2026', fill='black', font=f2)
+im3.save(os.path.join(out, '작은 판독.png'))
 pdf2 = FPDF(); pdf2.add_page(); pdf2.image(os.path.join(out, '판독시험.png'), x=10, y=20, w=190); pdf2.output(os.path.join(out, '스캔본.pdf'))
 meta = PngInfo(); meta.add_itxt('FeatherX:OCR', '{"v":1,"lang":"ko","w":[[1,1,9,9,0,"운영"],[10,1,19,9,0,"계획"],[1,20,9,29,1,"SEED"]]}')
+meta.add_itxt('FeatherX:Source', '{"v":1,"source":"feather-capture","app":"chrome","title":"시험 창","url":"https://example.com/a","time":1765170000000}')
 Image.new('RGB', (300, 200), (240, 240, 240)).save(os.path.join(out, '캡처 기록.png'), pnginfo=meta)
 try:
     urllib.request.urlretrieve('https://raw.githubusercontent.com/hahnlee/hwp.js/main/packages/parser/src/__tests__/data/basicsReport.hwp', os.path.join(out, '보고서 예제.hwp'))

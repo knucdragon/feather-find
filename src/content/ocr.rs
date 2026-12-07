@@ -184,6 +184,152 @@ pub fn from_shared_index(path: &str, size: u64, mtime_secs: u32) -> Option<Strin
     Some(text)
 }
 
+// ───────────── 그림 미리보기용: 낱말 자리와 찍을 때 정보 ─────────────
+
+/// 판독한 낱말 하나 (그림 점 좌표)
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordBox {
+    pub l: f32,
+    pub t: f32,
+    pub r: f32,
+    pub b: f32,
+    pub line: i64,
+    pub text: String,
+}
+
+/// 깃털 캡처가 남긴 정보 — 낱말 자리(형광펜용), 앱·창 제목·주소·찍은 때
+#[derive(Clone, Debug, Default)]
+pub struct CaptureData {
+    pub words: Vec<WordBox>,
+    pub app: String,
+    pub title: String,
+    pub url: String,
+    /// 찍은 때 (유닉스 밀리초, 모르면 0)
+    pub time_ms: i64,
+    /// 깃털 캡처가 찍은 그림인지 (출처 기록이 있음)
+    pub from_capture: bool,
+}
+
+/// 낱말 좌표 JSON → 낱말 목록
+pub fn parse_words(json: &str) -> Vec<WordBox> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let Some(ws) = v.get("w").and_then(|w| w.as_array()) else { return Vec::new() };
+    ws.iter()
+        .filter_map(|w| {
+            let a = w.as_array()?;
+            let n = |i: usize| a.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            let text = a.get(5)?.as_str()?.to_string();
+            if text.is_empty() {
+                return None;
+            }
+            Some(WordBox { l: n(0), t: n(1), r: n(2), b: n(3), line: a.get(4).and_then(|x| x.as_i64()).unwrap_or(0), text })
+        })
+        .collect()
+}
+
+/// 낱말 목록 → 깃털 캡처와 같은 꼴의 JSON (없으면 None)
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn words_json(lang: &str, words: &[WordBox]) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+    let w: Vec<serde_json::Value> = words
+        .iter()
+        .map(|w| serde_json::json!([w.l.round() as i64, w.t.round() as i64, w.r.round() as i64, w.b.round() as i64, w.line, w.text]))
+        .collect();
+    Some(serde_json::json!({"v": 1, "lang": lang, "w": w}).to_string())
+}
+
+fn apply_source(d: &mut CaptureData, json: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return };
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    d.app = s("app");
+    d.title = s("title");
+    d.url = s("url");
+    d.time_ms = v.get("time").and_then(|x| x.as_i64()).unwrap_or(0);
+    d.from_capture = true;
+}
+
+/// 그림 안 기록 → 공용 색인 순으로 찾음. 둘 다 없으면 None (깃털파인더가 스스로 판독한 그림 등)
+pub fn capture_data(path: &Path) -> Option<CaptureData> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mut d = CaptureData::default();
+    let (ocr, src) = match ext.as_str() {
+        "png" => (png_itxt(path, KEY_PNG), png_itxt(path, b"FeatherX:Source")),
+        "jpg" | "jpeg" | "jfif" => (jpg_xmp(path, "OCR"), jpg_xmp(path, "Source")),
+        _ => (None, None),
+    };
+    if let Some(j) = &src {
+        apply_source(&mut d, j);
+    }
+    if let Some(j) = &ocr {
+        d.words = parse_words(j);
+    }
+    if d.words.is_empty() || !d.from_capture {
+        if let Some(s) = shared_index_row(path) {
+            if d.words.is_empty() {
+                d.words = s.words;
+            }
+            if !d.from_capture {
+                d.app = s.app;
+                d.title = s.title;
+                d.url = s.url;
+                d.time_ms = s.time_ms;
+                d.from_capture = s.from_capture;
+            }
+        }
+    }
+    if d.words.is_empty() && !d.from_capture {
+        return None;
+    }
+    Some(d)
+}
+
+/// 공용 색인의 한 줄 (크기·고친 시각이 파일과 같을 때만 — 다르면 낱말 자리가 맞지 않음)
+fn shared_index_row(path: &Path) -> Option<CaptureData> {
+    let db = shared_index_path()?;
+    if !db.exists() {
+        return None;
+    }
+    let md = std::fs::metadata(path).ok()?;
+    let mt = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let conn = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_secs(2)).ok()?;
+    let (words, app, title, url, at, src, sz, mtime, state): (String, String, String, String, i64, String, i64, i64, i64) = conn
+        .query_row(
+            "SELECT words, app, title, url, captured_at, source, size, mtime, ocr_state FROM images WHERE path = ?1 COLLATE NOCASE",
+            [path.to_string_lossy()],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
+                    r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                ))
+            },
+        )
+        .ok()?;
+    let same = sz as u64 == md.len() && (mtime.div_euclid(1000) - mt).abs() <= 2;
+    Some(CaptureData {
+        words: if state == 1 && same { parse_words(&words) } else { Vec::new() },
+        app,
+        title,
+        url,
+        time_ms: at,
+        // 깃털 캡처가 찍은 것 (폴더에서 찾아 판독만 한 그림은 'folder')
+        from_capture: src.starts_with("feather-capture"),
+    })
+}
+
 fn shared_index_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("FF_IMAGE_INDEX") {
         return Some(p.into());
@@ -243,10 +389,17 @@ mod win {
     }
 
     fn recognize_bitmap(eng: &OcrEngine, sb: &SoftwareBitmap) -> Result<String, String> {
+        recognize_words(eng, sb, 1.0, false).map(|(t, _)| t)
+    }
+
+    /// 판독 + (원하면) 낱말 자리. k: 판독한 그림 / 원본 배율 — 자리는 원본 좌표로 되돌림
+    fn recognize_words(eng: &OcrEngine, sb: &SoftwareBitmap, k: f64, want: bool) -> Result<(String, Vec<super::WordBox>), String> {
         let res = eng.RecognizeAsync(sb).map_err(err)?.join().map_err(err)?;
         let lines = res.Lines().map_err(err)?;
         let n = lines.Size().map_err(err)?;
         let mut out = String::new();
+        let mut words = Vec::new();
+        let k = if k > 0.0 { k } else { 1.0 };
         for i in 0..n {
             let line = lines.GetAt(i).map_err(err)?;
             let t = line.Text().map_err(err)?.to_string_lossy();
@@ -256,8 +409,23 @@ mod win {
                 }
                 out.push_str(t.trim());
             }
+            if want {
+                if let Ok(ws) = line.Words() {
+                    let m = ws.Size().unwrap_or(0);
+                    for j in 0..m {
+                        let Ok(w) = ws.GetAt(j) else { continue };
+                        let (Ok(r), Ok(tx)) = (w.BoundingRect(), w.Text()) else { continue };
+                        let text = tx.to_string_lossy();
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        let f = |v: f32| (v as f64 / k) as f32;
+                        words.push(super::WordBox { l: f(r.X), t: f(r.Y), r: f(r.X + r.Width), b: f(r.Y + r.Height), line: i as i64, text });
+                    }
+                }
+            }
         }
-        Ok(out)
+        Ok((out, words))
     }
 
     /// 판독에 알맞은 배율: 너무 크면 줄이고, 작은 화면 그림은 두 배로 키움
@@ -299,14 +467,19 @@ mod win {
         Ok(Some(sb))
     }
 
-    pub fn image(path: &str) -> Result<String, String> {
+    pub fn image(path: &str) -> Result<(String, Vec<super::WordBox>), String> {
         let eng = engine().ok_or_else(|| NO_ENGINE.to_string())?;
         let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path)).map_err(err)?.join().map_err(err)?;
         let stream = file.OpenAsync(FileAccessMode::Read).map_err(err)?.join().map_err(err)?;
         let decoder = BitmapDecoder::CreateAsync(&stream).map_err(err)?.join().map_err(err)?;
         match decode(&decoder, max_dim())? {
-            Some(sb) => recognize_bitmap(&eng, &sb),
-            None => Ok(String::new()),
+            Some(sb) => {
+                // 판독은 줄이거나 키운 그림으로 — 낱말 자리는 원본(회전 반영) 좌표로 되돌림
+                let ow = decoder.OrientedPixelWidth().or_else(|_| decoder.PixelWidth()).unwrap_or(0);
+                let k = if ow > 0 { sb.PixelWidth().unwrap_or(ow as i32) as f64 / ow as f64 } else { 1.0 };
+                recognize_words(&eng, &sb, k, true)
+            }
+            None => Ok((String::new(), Vec::new())),
         }
     }
 
@@ -378,14 +551,15 @@ pub fn no_engine_msg() -> &'static str {
     }
 }
 
-/// 그림 한 장 판독
-pub fn image(path: &Path) -> Result<String, String> {
+/// 그림 한 장 판독 → (글자, 낱말 자리 JSON — 결과 미리보기의 형광펜용)
+pub fn image(path: &Path) -> Result<(String, Option<String>), String> {
     #[cfg(windows)]
     {
         win::init();
         let p = path.to_string_lossy();
         let p = p.strip_prefix(r"\\?\").unwrap_or(&p);
-        win::image(p)
+        let lang = win::language().unwrap_or_default();
+        win::image(p).map(|(t, w)| (t, words_json(&lang, &w)))
     }
     #[cfg(not(windows))]
     {
@@ -507,6 +681,53 @@ mod tests {
         std::fs::write(&jp, jpg).unwrap();
         assert_eq!(embedded(&jp).unwrap(), "운영 계획");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn capture_data_from_png() {
+        let dir = std::env::temp_dir().join(format!("ffcap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 깃털 캡처가 쓰는 꼴: 판독 결과와 출처를 iTXt 두 덩어리로
+        let j = r#"{"v":1,"lang":"ko","w":[[10,20,60,40,0,"사업"],[64,20,130,40,0,"계획서"],[10,50,50,70,1,"SEED"],[56,50,90,70,1,"LAB"]]}"#;
+        let src = r#"{"v":1,"source":"feather-capture","app":"chrome","title":"사업 \"계획\"","url":"https://a.kr/x?b=1&c=2","time":1765000000000}"#;
+        let mut v = png_with_itxt("FeatherX:OCR", j);
+        let extra = png_with_itxt("FeatherX:Source", src);
+        // 두 번째 그림의 iTXt 덩어리만 떼어 첫 그림의 IEND 앞에 넣음
+        let start = extra.windows(4).position(|w| w == b"iTXt").unwrap() - 4;
+        let end = extra.windows(4).position(|w| w == b"IEND").unwrap() - 4;
+        let at = v.windows(4).position(|w| w == b"IEND").unwrap() - 4;
+        v.splice(at..at, extra[start..end].iter().copied());
+        let png = dir.join("cap.png");
+        std::fs::write(&png, &v).unwrap();
+        let d = capture_data(&png).unwrap();
+        assert_eq!(d.words.len(), 4);
+        assert_eq!(d.words[1], WordBox { l: 64.0, t: 20.0, r: 130.0, b: 40.0, line: 0, text: "계획서".into() });
+        assert!(d.from_capture);
+        assert_eq!(d.app, "chrome");
+        assert_eq!(d.title, "사업 \"계획\"");
+        assert_eq!(d.url, "https://a.kr/x?b=1&c=2");
+        assert_eq!(d.time_ms, 1765000000000);
+        // 기록이 없는 그림
+        let plain = dir.join("plain.png");
+        std::fs::write(&plain, png_with_itxt("Comment", "x")).unwrap();
+        assert!(capture_data(&plain).is_none());
+        assert!(parse_words("[]").is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn words_json_roundtrip() {
+        let w = vec![
+            WordBox { l: 10.4, t: 20.0, r: 60.6, b: 40.0, line: 0, text: "따옴표\"와 역빗금\\".into() },
+            WordBox { l: 1.0, t: 2.0, r: 3.0, b: 4.0, line: 1, text: "SEED".into() },
+        ];
+        let j = super::words_json("ko", &w).unwrap();
+        let back = parse_words(&j);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].text, w[0].text);
+        assert_eq!((back[0].l, back[0].r), (10.0, 61.0));
+        assert_eq!(words_to_text(&j).unwrap(), "따옴표\"와 역빗금\\\nSEED");
+        assert!(super::words_json("ko", &[]).is_none());
     }
 
     #[test]

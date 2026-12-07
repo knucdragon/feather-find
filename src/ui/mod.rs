@@ -1425,7 +1425,8 @@ impl App {
             });
             ui.add_space(6.0);
             let docs = self.eng.cstats.docs.load(Ordering::Relaxed);
-            let pend = self.eng.content_pending();
+            // 판독 일감은 아래 '그림·스캔' 줄에 따로
+            let pend = (self.eng.content_pending() as u64).saturating_sub(self.eng.cstats.ocr_pending.load(Ordering::Relaxed)) as usize;
             let failed = self.eng.cstats.failed.load(Ordering::Relaxed);
             let cur = self.eng.cstats.current.lock().clone();
             ui.label(

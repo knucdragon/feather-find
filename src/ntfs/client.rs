@@ -93,12 +93,8 @@ fn connect() -> Result<Conn, String> {
         const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         let h = unsafe { CreateFileW(name.as_ptr(), CLIENT_ACCESS, 0, null(), OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, null_mut()) };
         if h != INVALID_HANDLE_VALUE {
-            let mut pid = 0u32;
-            let mut sess = u32::MAX;
-            let real = unsafe {
-                GetNamedPipeServerProcessId(h, &mut pid) != 0 && windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut sess) != 0
-            } && sess == 0;
-            if !real {
+            // 진짜 도우미가 만든 파이프인가: 주인이 SYSTEM 또는 관리자 그룹 (보통 사용자가 먼저 같은 이름을 만들 수 없음)
+            if !owned_by_system(h) {
                 unsafe { CloseHandle(h) };
                 return Err("도우미가 아닌 프로그램이 같은 이름을 쓰고 있음".into());
             }
@@ -120,6 +116,30 @@ fn connect() -> Result<Conn, String> {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn owned_by_system(h: HANDLE) -> bool {
+    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let r = unsafe { GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) };
+    if r != 0 || owner.is_null() {
+        return false;
+    }
+    let mut sp: windows_sys::core::PWSTR = null_mut();
+    let mut ok = false;
+    if unsafe { ConvertSidToStringSidW(owner, &mut sp) } != 0 && !sp.is_null() {
+        let mut n = 0;
+        while unsafe { *sp.add(n) } != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sp, n) });
+        ok = s == "S-1-5-18" || s == "S-1-5-32-544";
+        unsafe { LocalFree(sp as _) };
+    }
+    unsafe { LocalFree(sd as _) };
+    ok
 }
 
 /// 도우미 판(주고받는 방식)

@@ -85,17 +85,22 @@ jobs:
         shell: pwsh
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          Start-Transcript -Path "$PWD\logs\install-test.txt" | Out-Null
           $msi = (Resolve-Path dist/FeatherFind.msi).Path
           $p = Start-Process msiexec -ArgumentList "/i", "`"$msi`"", "/qn", "/l*v", "`"$PWD\logs\install.log`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "설치 실패 ($($p.ExitCode))" }
           $exe = "$env:LOCALAPPDATA\Programs\FeatherFind\FeatherFind.exe"
           if (-not (Test-Path $exe)) { throw "설치 후 실행 파일이 없음" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Programs\FeatherFind\licenses\Tossface-LICENSE.txt")) { throw "라이선스 파일이 없음" }
-          $arp = Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.DisplayName -eq '깃털 찾기' }
-          if (-not $arp) {
-            Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | ForEach-Object { Get-ItemProperty $_.PSPath } | Select-Object DisplayName, DisplayVersion | Out-String | Write-Host
-            throw "앱 및 기능에 '깃털 찾기'가 없음 (한글 이름 확인)"
-          }
+          # 사용자별 MSI 의 '앱 및 기능' 정보는 HKLM\...\Installer\UserData\<SID>\Products\*\InstallProperties 에 기록됨
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $keys = @(Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$sid\Products" -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.PSPath "InstallProperties" })
+          $keys += @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath })
+          $all = $keys | ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName }
+          $all | Select-Object DisplayName, DisplayVersion, Publisher | Out-String | Write-Host
+          $arp = $all | Where-Object { $_.DisplayName -eq '깃털 찾기' } | Select-Object -First 1
+          if (-not $arp) { throw "앱 및 기능에 '깃털 찾기'가 없음 (한글 이름 확인)" }
+          if ($arp.Publisher -ne '깃털x') { throw "게시자 이름이 맞지 않음: [$($arp.Publisher)]" }
           Write-Host "앱 및 기능: $($arp.DisplayName) $($arp.DisplayVersion) / $($arp.Publisher)"
           $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "*.lnk" | Where-Object { $_.Name -eq '깃털 찾기.lnk' }
           if (-not $lnk) { Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" | Out-String | Write-Host; throw "시작 메뉴 바로 가기 '깃털 찾기'가 없음" }
@@ -122,6 +127,7 @@ jobs:
           $run = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -ErrorAction SilentlyContinue).FeatherFind
           if ($run) { throw "지운 뒤에도 시작 프로그램 등록이 남음" }
           Write-Host "설치·실행·지우기 시험 통과"
+          Stop-Transcript | Out-Null
           $global:LASTEXITCODE = 0
 
       - name: 설치 파일 올리기 (release 브랜치)

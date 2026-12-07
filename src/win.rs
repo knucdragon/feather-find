@@ -71,7 +71,7 @@ pub fn single_instance(show_existing: bool) -> bool {
     true
 }
 
-/// 떠 있는 깃털 찾기가 끝날 때까지 기다림 (최대 `ms`)
+/// 떠 있는 깃털파인더가 끝날 때까지 기다림 (최대 `ms`)
 pub fn wait_exit(ms: u64) {
     use windows_sys::Win32::System::Threading::OpenMutexW;
     let name = wide("Local\\FeatherFind.Instance");
@@ -91,7 +91,7 @@ pub fn wait_exit(ms: u64) {
     }
 }
 
-/// 떠 있는 깃털 찾기를 끝냄 (설치·제거 때)
+/// 떠 있는 깃털파인더를 끝냄 (설치·제거 때)
 pub fn quit_existing() {
     let t = existing_tray();
     if !t.is_null() {
@@ -208,7 +208,7 @@ unsafe fn add_tray(hwnd: HWND) {
     let cx = GetSystemMetrics(SM_CXSMICON);
     let cy = GetSystemMetrics(SM_CYSMICON);
     nid.hIcon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR) as HICON;
-    let tip = wide("깃털 찾기 — Ctrl+Alt+F");
+    let tip = wide("깃털파인더 — Ctrl+Alt+F");
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     Shell_NotifyIconW(NIM_ADD, &nid);
@@ -226,7 +226,7 @@ pub fn remove_tray() {
 
 unsafe fn tray_menu(hwnd: HWND) {
     let m = CreatePopupMenu();
-    let open = wide("깃털 찾기 열기\tCtrl+Alt+F");
+    let open = wide("깃털파인더 열기\tCtrl+Alt+F");
     let quit = wide("끝내기");
     AppendMenuW(m, MF_STRING, ID_OPEN, open.as_ptr());
     AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
@@ -310,7 +310,7 @@ fn tray_thread(hotkey: bool) {
             lpszClassName: cls.as_ptr(),
         };
         RegisterClassW(&wc);
-        let title = wide("깃털 찾기");
+        let title = wide("깃털파인더");
         // 보이지 않는 창 (알림 영역 메뉴가 제대로 닫히려면 메시지 전용 창이 아닌 보통 창이어야 함)
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         if hwnd.is_null() {

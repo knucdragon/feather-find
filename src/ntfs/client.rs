@@ -1,4 +1,4 @@
-//! 고속 색인 도우미와 이야기하는 쪽 (보통 권한의 깃털 찾기)
+//! 고속 색인 도우미와 이야기하는 쪽 (보통 권한의 깃털파인더)
 
 use super::helper::{self, PipeIo, CLIENT_ACCESS, PIPE_NAME, SERVICE_NAME};
 use super::mft::{Item, Listing};
@@ -244,7 +244,7 @@ pub fn since(letter: char, id: u64, from: i64) -> Result<Since, String> {
     }
 }
 
-/// 깃털 찾기를 지우는 중임을 알림 → 도우미가 실행 파일이 없어진 뒤 스스로 정리
+/// 깃털파인더를 지우는 중임을 알림 → 도우미가 실행 파일이 없어진 뒤 스스로 정리
 pub fn bye() {
     if !installed() {
         return;

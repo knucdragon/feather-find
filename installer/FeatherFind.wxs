@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 깃털 찾기 설치 파일 (사용자별 설치, 관리자 권한 불필요) — GitHub Actions 윈도 서버에서 WiX 5 로 만듦 -->
+<!-- 깃털파인더 설치 파일 (사용자별 설치, 관리자 권한 불필요) — GitHub Actions 윈도 서버에서 WiX 5 로 만듦 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="깃털 찾기" Manufacturer="깃털x" Version="$(var.Version)"
+  <Package Name="깃털파인더" Manufacturer="깃털x" Version="$(var.Version)"
            UpgradeCode="7C3E1A54-2B8F-4D6E-9A11-F1ED0F11D001" Scope="perUser" Language="1042" Codepage="949">
-    <SummaryInformation Description="깃털 찾기 설치" Manufacturer="깃털x" Codepage="949" />
-    <MajorUpgrade DowngradeErrorMessage="더 새로운 깃털 찾기가 이미 설치되어 있습니다." Schedule="afterInstallInitialize" />
+    <SummaryInformation Description="깃털파인더 설치" Manufacturer="깃털x" Codepage="949" />
+    <MajorUpgrade DowngradeErrorMessage="더 새로운 깃털파인더가 이미 설치되어 있습니다." Schedule="afterInstallInitialize" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="AppIcon" SourceFile="$(var.SrcDir)\assets\icon\app.ico" />
@@ -35,7 +35,7 @@
         <RemoveFolder Id="RmLic" Directory="LicDir" On="uninstall" />
       </Component>
       <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="3B9F0E21-6C4A-4F7D-8E52-0A1F1D2C3B03">
-        <Shortcut Id="StartMenuShortcut" Name="깃털 찾기" Description="PC 파일 이름·문서 내용 검색"
+        <Shortcut Id="StartMenuShortcut" Name="깃털파인더" Description="PC 파일 이름·문서 내용 검색"
                   Target="[INSTALLFOLDER]FeatherFind.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
         <RegistryValue Root="HKCU" Key="Software\FeatherFind" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -45,7 +45,7 @@
       </Component>
     </ComponentGroup>
 
-    <Feature Id="Main" Title="깃털 찾기" Level="1">
+    <Feature Id="Main" Title="깃털파인더" Level="1">
       <ComponentGroupRef Id="AppFiles" />
     </Feature>
 

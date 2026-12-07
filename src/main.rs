@@ -1,4 +1,4 @@
-//! 깃털 찾기 — PC 안 파일 이름과 문서 속 글자를 치는 대로 바로 찾는 프로그램 (깃털x)
+//! 깃털파인더 — PC 안 파일 이름과 문서 속 글자를 치는 대로 바로 찾는 프로그램 (깃털x)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod content;
@@ -92,7 +92,7 @@ fn main() {
             let _ = std::fs::remove_dir_all(platform::data_dir());
             return;
         }
-        // 깃털 탐색기 등: `--query 검색어` → 떠 있는 깃털 찾기 창을 그 검색어로
+        // 깃털 탐색기 등: `--query 검색어` → 떠 있는 깃털파인더 창을 그 검색어로
         if let Some(k) = args.iter().position(|a| a == "--query") {
             let q = args.get(k + 1).cloned().unwrap_or_default();
             if pipe::ask(&format!("S\t{q}")).is_some() {
@@ -110,7 +110,7 @@ fn main() {
     let st = eng.settings.read().clone();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("깃털 찾기")
+            .with_title("깃털파인더")
             .with_app_id("FeatherFind")
             .with_inner_size([st.win_w.max(680.0), st.win_h.max(440.0)])
             .with_min_inner_size([680.0, 440.0])
@@ -123,7 +123,7 @@ fn main() {
         ..Default::default()
     };
     let e2 = eng.clone();
-    let r = eframe::run_native("깃털 찾기", opts, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, e2)))));
+    let r = eframe::run_native("깃털파인더", opts, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, e2)))));
     if let Err(e) = r {
         platform::log(&format!("화면을 띄우지 못함: {e}"));
     }

@@ -33,11 +33,11 @@ BEGIN
     BLOCK "041204B0"
     BEGIN
       VALUE "CompanyName", "깃털x"
-      VALUE "FileDescription", "깃털 찾기"
+      VALUE "FileDescription", "깃털파인더"
       VALUE "FileVersion", "{ver}"
       VALUE "InternalName", "FeatherFind"
       VALUE "OriginalFilename", "FeatherFind.exe"
-      VALUE "ProductName", "깃털 찾기"
+      VALUE "ProductName", "깃털파인더"
       VALUE "ProductVersion", "{ver}"
       VALUE "LegalCopyright", "깃털x"
     END

@@ -73,7 +73,7 @@ jobs:
       - name: 한국어 글자 판독 기능 설치 (시험용)
         shell: pwsh
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 3
         run: |
           $n = "Language.OCR~~~ko-KR~0.0.1.0"
           $c = Get-WindowsCapability -Online -Name $n
@@ -110,12 +110,12 @@ jobs:
           $keys += @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath })
           $all = $keys | ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName }
           $all | Select-Object DisplayName, DisplayVersion, Publisher | Out-String | Write-Host
-          $arp = $all | Where-Object { $_.DisplayName -eq '깃털 찾기' } | Select-Object -First 1
-          if (-not $arp) { throw "앱 및 기능에 '깃털 찾기'가 없음 (한글 이름 확인)" }
+          $arp = $all | Where-Object { $_.DisplayName -eq '깃털파인더' } | Select-Object -First 1
+          if (-not $arp) { throw "앱 및 기능에 '깃털파인더'가 없음 (한글 이름 확인)" }
           if ($arp.Publisher -ne '깃털x') { throw "게시자 이름이 맞지 않음: [$($arp.Publisher)]" }
           Write-Host "앱 및 기능: $($arp.DisplayName) $($arp.DisplayVersion) / $($arp.Publisher)"
-          $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "*.lnk" | Where-Object { $_.Name -eq '깃털 찾기.lnk' }
-          if (-not $lnk) { Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" | Out-String | Write-Host; throw "시작 메뉴 바로 가기 '깃털 찾기'가 없음" }
+          $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "*.lnk" | Where-Object { $_.Name -eq '깃털파인더.lnk' }
+          if (-not $lnk) { Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" | Out-String | Write-Host; throw "시작 메뉴 바로 가기 '깃털파인더'가 없음" }
           if ($arp.DisplayVersion -ne "${{ steps.ver.outputs.version }}") { throw "앱 및 기능 버전이 맞지 않음: $($arp.DisplayVersion)" }
           Start-Sleep -Seconds 15
           $running = Get-Process FeatherFind -ErrorAction SilentlyContinue
@@ -158,7 +158,7 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@users.noreply.github.com"
           git add -A
-          git commit -q -m "깃털 찾기 $v (시험 통과)"
+          git commit -q -m "깃털파인더 $v (시험 통과)"
           git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" release
 
       - name: 기록 올리기 (ci-logs 브랜치)

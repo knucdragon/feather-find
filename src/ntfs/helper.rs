@@ -1,10 +1,10 @@
 //! 고속 색인 도우미 (윈도 서비스) — 관리자 권한으로 NTFS 디스크 목록·변경 기록을 읽어 넘겨줌
 //!
-//! - 설치: `FeatherFind.exe --helper-install <깃털 찾기 경로>` (관리자) → `C:\Program Files\FeatherFind\FeatherFindHelper.exe`
+//! - 설치: `FeatherFind.exe --helper-install <깃털파인더 경로>` (관리자) → `C:\Program Files\FeatherFind\FeatherFindHelper.exe`
 //!   로 복사(사용자가 바꿀 수 없는 곳)하고 서비스 등록. 일반 사용자도 서비스를 켤 수 있게 권한을 줌
 //! - 실행: 필요할 때 프로그램이 켜고, 5분 동안 요청이 없으면 스스로 꺼짐
 //! - 받는 요청: 드라이브 문자 하나뿐 (`LIST C`, `USN C`, `SINCE C <저널> <위치>`, `HELLO`, `BYE`)
-//! - 지움: 깃털 찾기를 지우면(`BYE` 후 실행 파일이 없어지면) 스스로 서비스·파일·레지스트리를 정리함
+//! - 지움: 깃털파인더를 지우면(`BYE` 후 실행 파일이 없어지면) 스스로 서비스·파일·레지스트리를 정리함
 
 use super::mft::{self, Volume};
 use super::usn;
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 pub const SERVICE_NAME: &str = "FeatherFindHelper";
-pub const DISPLAY_NAME: &str = "깃털 찾기 고속 색인 도우미";
+pub const DISPLAY_NAME: &str = "깃털파인더 고속 색인 도우미";
 pub const PIPE_NAME: &str = r"\\.\pipe\FeatherFind.Helper";
 /// 주고받는 방식이 바뀌면 올림 (낮은 도우미는 다시 설치 안내)
 pub const PROTO: u32 = 1;
@@ -376,7 +376,7 @@ pub fn handle_request(line: &str, w: &mut impl Write, user: Option<&str>) -> io:
             }
         }
         "BYE" => {
-            // 깃털 찾기를 지우는 중: 실행 파일이 없어지면 스스로 정리
+            // 깃털파인더를 지우는 중: 실행 파일이 없어지면 스스로 정리
             if !BYE.swap(true, Ordering::SeqCst) {
                 std::thread::spawn(|| {
                     for _ in 0..90 {
@@ -654,7 +654,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
     let h = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(ctrl_handler), null()) };
     STATUS.store(h as isize, Ordering::SeqCst);
     set_status(SERVICE_RUNNING, 0);
-    // 깃털 찾기가 모두 지워졌으면 스스로 정리하고 끝냄
+    // 깃털파인더가 모두 지워졌으면 스스로 정리하고 끝냄
     if !any_client_exists() {
         self_remove();
         set_status(SERVICE_STOPPED, 0);
@@ -811,7 +811,7 @@ pub fn install(client: &str) -> Result<(), String> {
         }
         old
     };
-    let mut desc = wide("깃털 찾기가 NTFS 디스크 목록(MFT)과 변경 기록을 빠르게 읽도록 돕는 도우미 · 필요할 때만 켜지고 쉬면 꺼짐 · 깃털 찾기를 지우면 스스로 정리됨");
+    let mut desc = wide("깃털파인더가 NTFS 디스크 목록(MFT)과 변경 기록을 빠르게 읽도록 돕는 도우미 · 필요할 때만 켜지고 쉬면 꺼짐 · 깃털파인더를 지우면 스스로 정리됨");
     let d = SERVICE_DESCRIPTIONW { lpDescription: desc.as_mut_ptr() };
     unsafe { ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, &d as *const _ as *const _) };
     if let Some(sa) = security_attrs(SERVICE_SDDL) {

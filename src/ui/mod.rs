@@ -382,7 +382,7 @@ impl App {
         self.icons.paint(ui, "app", Rect::from_center_size(egui::pos2(x + 13.0, cy), Vec2::splat(30.0)));
         x += 32.0;
         if wide {
-            let g = ui.painter().layout_no_wrap("깃털 찾기".into(), theme::title(17.0), p.text);
+            let g = ui.painter().layout_no_wrap("깃털파인더".into(), theme::title(17.0), p.text);
             ui.painter().galley(egui::pos2(x, cy - g.size().y / 2.0), g.clone(), p.text);
             x += g.size().x + 20.0;
         }
@@ -1502,7 +1502,7 @@ impl App {
                 self.eng.set_fast(on);
             }
             ui.label(
-                egui::RichText::new("처음 켤 때 한 번만 관리자 승인 창이 뜸 · 작은 도우미 서비스가 필요할 때만 켜지고 쉬면 꺼짐 · 읽기만 하며, 다른 사용자 폴더는 색인하지 않음 · 깃털 찾기를 지우면 도우미도 함께 정리됨")
+                egui::RichText::new("처음 켤 때 한 번만 관리자 승인 창이 뜸 · 작은 도우미 서비스가 필요할 때만 켜지고 쉬면 꺼짐 · 읽기만 하며, 다른 사용자 폴더는 색인하지 않음 · 깃털파인더를 지우면 도우미도 함께 정리됨")
                     .font(theme::body(12.0))
                     .color(p.text3),
             );
@@ -1568,7 +1568,7 @@ impl App {
         let mut icons = std::mem::replace(&mut self.icons, Icons::new());
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.section_title(ui, "app", "깃털 찾기", "", &mut icons);
+            self.section_title(ui, "app", "깃털파인더", "", &mut icons);
             ui.label(egui::RichText::new(format!("버전 {} · 깃털x — 가볍고 빠르게, 광고 없이", env!("CARGO_PKG_VERSION"))).font(theme::body(13.0)).color(p.text2));
             ui.label(egui::RichText::new("글꼴: 프리텐다드·페이퍼로지(SIL OFL 1.1) · 아이콘: 토스페이스(토스팀)").font(theme::body(12.0)).color(p.text3));
             ui.horizontal(|ui| {
@@ -1596,7 +1596,7 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 70.0), Sense::hover());
                     self.icons.paint(ui, "app", Rect::from_center_size(egui::pos2(r.center().x, r.center().y), Vec2::splat(68.0)));
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("깃털 찾기를 시작할게요").font(theme::title(24.0)).color(p.text));
+                        ui.label(egui::RichText::new("깃털파인더를 시작할게요").font(theme::title(24.0)).color(p.text));
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("PC 안 파일 이름과 문서 속 글자를 미리 정리해 두고, 치는 대로 바로 찾아 드림").font(theme::body(14.0)).color(p.text2));
                     });

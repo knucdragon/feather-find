@@ -1,9 +1,9 @@
-//! 다른 프로그램(깃털 탐색기)이 깃털 찾기 색인으로 검색하는 통로 — 이름 있는 파이프
+//! 다른 프로그램(깃털 탐색기)이 깃털파인더 색인으로 검색하는 통로 — 이름 있는 파이프
 //!
 //! - 이름: `\\.\pipe\FeatherFind.Query.<세션 번호>` (같은 로그인 세션의 같은 사용자만 열 수 있음)
 //! - 요청 한 줄(UTF-8):
 //!   - `Q\t<표시>\t<최대 개수>\t<검색어>` — 표시: `c` 문서 내용도, `n` 이름만, `p` 띄어 쓴 그대로, `w` 낱말 따로 (없으면 설정대로)
-//!   - `S\t<검색어>` — 깃털 찾기 창을 그 검색어로 띄움
+//!   - `S\t<검색어>` — 깃털파인더 창을 그 검색어로 띄움
 //!   - `P` — 살아 있는지
 //! - 답(Q): `H\t<모두>\t<이름>\t<내용>\t<ms>` 다음 `R\t<맞은 곳 N|C|B>\t<출처 d|o>\t<폴더 0|1>\t<크기>\t<고친 시각(유닉스 초)>\t<경로>\t<미리 보기>` 여러 줄, 끝에 `E`
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -164,7 +164,7 @@ mod win {
             .ok();
     }
 
-    /// 이미 떠 있는 깃털 찾기에 요청을 보냄 (떠 있지 않으면 None)
+    /// 이미 떠 있는 깃털파인더에 요청을 보냄 (떠 있지 않으면 None)
     pub fn ask(line: &str) -> Option<String> {
         let name = wide(&pipe_name());
         let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, null_mut()) };

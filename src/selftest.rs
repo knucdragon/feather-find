@@ -210,7 +210,7 @@ fn fast_and_engine(dir: &str, files: &[(String, u64, u32)], check: &mut impl FnM
     check(r.is_ok() && client::installed(), "고속 색인 도우미 설치(서비스 등록)");
     let v = client::hello();
     println!("  도우미 판: {v:?}");
-    check(v == Ok(helper::PROTO), "도우미 켜고 연결 (세션 0 확인)");
+    check(v == Ok(helper::PROTO), "도우미 켜고 연결 (파이프 주인 확인)");
     let letter = dir.chars().next().unwrap_or('C').to_ascii_uppercase();
     let cancel = AtomicBool::new(false);
     let t = Instant::now();

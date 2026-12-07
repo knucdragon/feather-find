@@ -40,6 +40,8 @@ jobs:
     name: 윈도에서 시험
     needs: build
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -67,6 +69,7 @@ jobs:
           $p = Start-Process dist/FeatherFind.exe -ArgumentList "--selftest", "`"$dir`"" -PassThru -Wait -RedirectStandardOutput logs/selftest.txt -RedirectStandardError logs/selftest-err.txt
           Get-Content logs/selftest.txt -Encoding utf8
           if ($p.ExitCode -ne 0) { throw "자동 시험 실패 ($($p.ExitCode))" }
+          $global:LASTEXITCODE = 0
 
       - name: 설치·실행·지우기 시험
         shell: pwsh
@@ -108,6 +111,7 @@ jobs:
           $run = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -ErrorAction SilentlyContinue).FeatherFind
           if ($run) { throw "지운 뒤에도 시작 프로그램 등록이 남음" }
           Write-Host "설치·실행·지우기 시험 통과"
+          $global:LASTEXITCODE = 0
 
       - name: 기록 올리기 (ci-logs 브랜치)
         if: always()

@@ -1,5 +1,6 @@
 """CI 시험용 문서·폴더 만들기 (python tools/ci_samples.py <폴더>)"""
 import os, sys, zipfile, urllib.request
+sys.stdout.reconfigure(encoding="utf-8")
 out = sys.argv[1]
 os.makedirs(out, exist_ok=True)
 from docx import Document

@@ -1,0 +1,126 @@
+name: 빌드·시험
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 윈도용 실행 파일·MSI 만들기
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 도구 설치
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wixl msitools
+          pip install --quiet olefile
+          rustup target add x86_64-pc-windows-gnu
+      - name: 빌드
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: MSI 만들기
+        run: |
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/FeatherFind.exe dist/
+          python3 installer/build_msi.py dist/FeatherFind.exe dist/FeatherFind.msi
+          sha256sum dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-build
+          path: dist/
+
+  windows:
+    name: 윈도에서 시험
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-build
+          path: dist
+      - name: 준비
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          python -m pip install --quiet python-docx openpyxl python-pptx fpdf2
+
+      - name: 단위 시험 (윈도에서 직접 빌드)
+        shell: pwsh
+        run: |
+          cargo test --release 2>&1 | Tee-Object -FilePath logs/unit.txt
+          if ($LASTEXITCODE -ne 0) { throw "단위 시험 실패" }
+
+      - name: 자동 시험 (배포용 실행 파일)
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $dir = Join-Path $env:RUNNER_TEMP "ff 시험"
+          python tools/ci_samples.py $dir 2>&1 | Tee-Object -FilePath logs/samples.txt
+          $p = Start-Process dist/FeatherFind.exe -ArgumentList "--selftest", "`"$dir`"" -PassThru -Wait -RedirectStandardOutput logs/selftest.txt -RedirectStandardError logs/selftest-err.txt
+          Get-Content logs/selftest.txt -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw "자동 시험 실패 ($($p.ExitCode))" }
+
+      - name: 설치·실행·지우기 시험
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $msi = (Resolve-Path dist/FeatherFind.msi).Path
+          $p = Start-Process msiexec -ArgumentList "/i", "`"$msi`"", "/qn", "/l*v", "`"$PWD\logs\install.log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "설치 실패 ($($p.ExitCode))" }
+          $exe = "$env:LOCALAPPDATA\Programs\FeatherFind\FeatherFind.exe"
+          if (-not (Test-Path $exe)) { throw "설치 후 실행 파일이 없음" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\FeatherFind\licenses\Tossface-LICENSE.txt")) { throw "라이선스 파일이 없음" }
+          $arp = Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.DisplayName -eq '깃털 찾기' }
+          if (-not $arp) {
+            Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall | ForEach-Object { Get-ItemProperty $_.PSPath } | Select-Object DisplayName, DisplayVersion | Out-String | Write-Host
+            throw "앱 및 기능에 '깃털 찾기'가 없음 (한글 이름 확인)"
+          }
+          Write-Host "앱 및 기능: $($arp.DisplayName) $($arp.DisplayVersion) / $($arp.Publisher)"
+          $lnk = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter "*.lnk" | Where-Object { $_.Name -like '깃털*' }
+          Write-Host "시작 메뉴: $($lnk.Name)"
+          Start-Sleep -Seconds 15
+          $running = Get-Process FeatherFind -ErrorAction SilentlyContinue
+          Write-Host "설치 뒤 자동 실행: $([bool]$running)"
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $gr = [System.Drawing.Graphics]::FromImage($bmp)
+            $gr.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD\logs\screen.png")
+          } catch { Write-Host "화면 그림 실패: $_" }
+          if (Test-Path "$env:LOCALAPPDATA\FeatherFind\log.txt") { Copy-Item "$env:LOCALAPPDATA\FeatherFind\log.txt" logs/app-log.txt; Get-Content logs/app-log.txt -Encoding utf8 }
+          if (Test-Path "$env:LOCALAPPDATA\FeatherFind\settings.json") { Copy-Item "$env:LOCALAPPDATA\FeatherFind\settings.json" logs/settings.json }
+          $u = Start-Process msiexec -ArgumentList "/x", "`"$msi`"", "/qn", "/l*v", "`"$PWD\logs\uninstall.log`"" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "지우기 실패 ($($u.ExitCode))" }
+          Start-Sleep -Seconds 4
+          if (Test-Path $exe) { throw "지운 뒤에도 실행 파일이 남음" }
+          if (Get-Process FeatherFind -ErrorAction SilentlyContinue) { throw "지운 뒤에도 프로그램이 떠 있음" }
+          if (Test-Path "$env:LOCALAPPDATA\FeatherFind") { throw "지운 뒤에도 색인 폴더가 남음" }
+          $run = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -ErrorAction SilentlyContinue).FeatherFind
+          if ($run) { throw "지운 뒤에도 시작 프로그램 등록이 남음" }
+          Write-Host "설치·실행·지우기 시험 통과"
+
+      - name: 기록 올리기 (ci-logs 브랜치)
+        if: always()
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "cilog"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item logs/* $d -ErrorAction SilentlyContinue
+          "run ${{ github.run_number }} / ${{ github.sha }} / ${{ job.status }}" | Out-File "$d/status.txt" -Encoding utf8
+          Set-Location $d
+          git init -q -b ci-logs
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -q -m "시험 기록 ${{ github.run_number }}"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ci-logs

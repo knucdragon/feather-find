@@ -1,0 +1,33 @@
+"""CI 시험용 문서·폴더 만들기 (python tools/ci_samples.py <폴더>)"""
+import os, sys, zipfile, urllib.request
+out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
+from docx import Document
+from openpyxl import Workbook
+from pptx import Presentation
+from fpdf import FPDF
+d = Document(); d.add_heading('2026 SEED Lab 운영계획', 1); d.add_paragraph('seed lab 기술이전 성과와 운영 예산을 정리함.'); d.save(os.path.join(out, 'SEED_LAB 운영계획.docx'))
+wb = Workbook(); ws = wb.active; ws['A1'] = 'SEED-LAB 참가기업'; ws['A2'] = '고결 주식회사'; wb.save(os.path.join(out, '투자 현황.xlsx'))
+p = Presentation(); s = p.slides.add_slide(p.slide_layouts[1]); s.shapes.title.text = '모두의 창업'; s.placeholders[1].text = '멘토링과 seed lab 연계'; p.save(os.path.join(out, '발표.pptx'))
+sec = ('<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" '
+       'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:p><hp:run><hp:t>창업기획자 등록 신청 — SEED</hp:t></hp:run>'
+       '<hp:run><hp:t> Lab 운영계획</hp:t></hp:run></hp:p></hs:sec>')
+with zipfile.ZipFile(os.path.join(out, '2027 사업계획서.hwpx'), 'w') as z:
+    z.writestr('mimetype', 'application/hwp+zip'); z.writestr('Contents/section0.xml', sec)
+open(os.path.join(out, 'SEED_LAB 결과.txt'), 'wb').write('회의록 seed lab 후속'.encode('cp949'))
+open(os.path.join(out, 'lab_seed 메모.txt'), 'w', encoding='utf-8').write('순서가 다른 이름')
+font = r'C:\Windows\Fonts\malgun.ttf' if os.name == 'nt' else '/usr/share/fonts/truetype/nanum/NanumGothic.ttf'
+pdf = FPDF(); pdf.add_page(); pdf.add_font('K', fname=font); pdf.set_font('K', size=12)
+pdf.multi_cell(0, 8, '창업도약패키지 신청서\nSEED LAB 멘토 기관 운영계획'); pdf.output(os.path.join(out, '신청서.pdf'))
+try:
+    urllib.request.urlretrieve('https://raw.githubusercontent.com/hahnlee/hwp.js/main/packages/parser/src/__tests__/data/basicsReport.hwp', os.path.join(out, '보고서 예제.hwp'))
+except Exception as e:
+    print('HWP 예제 받기 실패', e)
+# 260자 넘는 깊은 경로
+deep = out
+for k in range(7):
+    deep = os.path.join(deep, f'아주긴폴더이름_{k}_' + 'x' * 30)
+long = '\\\\?\\' + os.path.abspath(deep) if os.name == 'nt' else deep
+os.makedirs(long, exist_ok=True)
+open(os.path.join(long, 'SEED_LAB 깊은 곳.txt'), 'w', encoding='utf-8').write('깊은 곳의 seed lab')
+print('만든 경로 길이', len(os.path.join(deep, 'SEED_LAB 깊은 곳.txt')))

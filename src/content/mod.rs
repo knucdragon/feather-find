@@ -851,6 +851,39 @@ mod tests {
         assert_eq!(verify_count(samples[1], &terms, &mut buf), None);
     }
 
+    /// 아무렇게나 만든 글로: 빠른 확인 = 자리표 확인, 표시 자리는 글자 경계이고 검색어와 같음
+    #[test]
+    fn random_texts_consistent() {
+        let parts = ["SEED", "lab", "seed-lab", "씨드", "랩", " ", "\n", "·", "기술", "이전", "기술 이전", "_", "Ａ", "😀", "x"];
+        let mut r = 7u64;
+        let mut rnd = |n: usize| {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            (r % n as u64) as usize
+        };
+        let mut buf = Vec::new();
+        for _ in 0..3000 {
+            let mut t = String::new();
+            for _ in 0..rnd(40) {
+                t.push_str(parts[rnd(parts.len())]);
+            }
+            let q = ["seed lab", "기술이전", "씨드랩", "x"][rnd(4)];
+            let needles = vec![norm_term(q).into_bytes()];
+            let fast = verify_count(&t, &needles, &mut buf);
+            let slow = verify(&t, &needles).map(|v| v.0);
+            assert_eq!(fast.is_some(), slow.is_some(), "{t:?} / {q}");
+            let (n, ps) = passages(&t, &needles, 50);
+            assert_eq!(n > 0, fast.is_some());
+            for (snip, marks) in &ps {
+                for &(s, e) in marks {
+                    assert!(snip.is_char_boundary(s) && snip.is_char_boundary(e), "{snip:?} {s}..{e}");
+                    assert_eq!(norm_term(&snip[s..e]).into_bytes(), needles[0], "{snip:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn many_passages() {
         let text = format!("첫머리 SEED Lab 소개.\n{}중간에 seed-lab 다시.\n{}끝에 seed lab", "가".repeat(300), "나".repeat(300));

@@ -176,6 +176,8 @@ pub struct Engine {
     queue_cv: Condvar,
     pub cstats: ContentStats,
     pub content_paused: AtomicBool,
+    /// 깃털 캡처 공용 색인을 마지막으로 본 상태
+    capture_sig: Mutex<(i64, i64, i64)>,
     /// 저절로 쉬는 까닭 (0 없음 · 1 전체 화면 · 2 배터리 — 배터리는 글자 판독만 쉼)
     pub auto_pause: AtomicU8,
     /// 창이 보이는지, 숨긴 시각(초), 숨겨 둔 동안 메모리를 반납했는지
@@ -256,6 +258,7 @@ impl Engine {
             queue_cv: Condvar::new(),
             cstats: ContentStats::default(),
             content_paused: AtomicBool::new(false),
+            capture_sig: Mutex::new((-1, -1, -1)),
             auto_pause: AtomicU8::new(0),
             visible: AtomicBool::new(true),
             hidden_at: AtomicU64::new(0),
@@ -785,6 +788,8 @@ impl Engine {
                 *g = c;
                 drop(g);
                 self.bump();
+                // 번호가 바뀌어 검색 띠도 새로
+                self.refold(slot);
             }
         }
         let g = slot.seg.read();
@@ -830,6 +835,67 @@ impl Engine {
                 }
             });
         }
+    }
+
+    /// 깃털 캡처가 판독해 둔 그림 글자를 내용 색인에 바로 넣음 (30초마다, 바뀐 것이 있을 때만)
+    /// — 저장 폴더의 '내용' 설정이나 판독 차례와 상관없이 캡처 글자로 곧바로 찾게.
+    ///   이름 색인에 있는 파일(켠 위치·제외 안 한 곳·시스템 영역 아님)만, 파일이 기록과 같을 때만
+    fn sync_captures(&self) -> usize {
+        {
+            let st = self.settings.read();
+            if !st.content_index || !st.ocr {
+                return 0;
+            }
+        }
+        let last = *self.capture_sig.lock();
+        let Some((sig, rows)) = ocr::shared_index_done(last) else { return 0 };
+        let enabled: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.cfg.read().enabled).cloned().collect();
+        // 아직 목록을 만드는 위치가 있으면 다음에 다시 봄 (그 안의 캡처를 놓치지 않게)
+        let all_ready = enabled.iter().all(|s| matches!(s.state(), SlotState::Ready | SlotState::Offline));
+        let slots: Vec<Arc<Slot>> = enabled.into_iter().filter(|s| s.state() == SlotState::Ready).collect();
+        let mut added = 0;
+        for (path, size, mtime_ms) in rows {
+            let secs = mtime_ms.div_euclid(1000);
+            // 이름 색인에 있는 파일만 (가장 긴 뿌리)
+            let Some(slot) = slots.iter().filter(|s| s.seg.read().relative(&path).is_some()).max_by_key(|s| s.path.len()) else { continue };
+            let visible = {
+                let g = slot.seg.read();
+                g.lookup(&path).map(|i| i != 0 && !g.is_dead(i) && !fl::sys_hidden(g.flags[i as usize])).unwrap_or(false)
+            };
+            if !visible {
+                continue;
+            }
+            // 이미 같은 판의 그림 글자가 있으면 건너뜀
+            let have = self.store_w.lock().as_ref().and_then(|s| s.lookup(&path));
+            if let Some((_, sz, mt, _, sr)) = have {
+                if sz == size && (mt as i64 - secs).abs() <= 2 && sr == src::OCR {
+                    continue;
+                }
+            }
+            let Some(e) = scan::stat_path(&path) else { continue };
+            if e.size != size || (e.mtime as i64 - secs).abs() > 2 {
+                continue;
+            }
+            let Some(text) = ocr::from_shared_index(&path, e.size, e.mtime) else { continue };
+            let text = content::extract::collapse_ws(&text, content::extract::MAX_CHARS);
+            if text.trim().is_empty() {
+                continue;
+            }
+            if let Some(s) = self.store_w.lock().as_ref() {
+                if s.put(&path, e.size, e.mtime, content::ST_OK, &text, "", src::OCR).is_ok() {
+                    added += 1;
+                }
+            }
+        }
+        if all_ready {
+            *self.capture_sig.lock() = sig;
+        }
+        if added > 0 {
+            self.cstats.docs.store(self.store_w.lock().as_ref().map(|s| s.count_ok()).unwrap_or(0), Ordering::Relaxed);
+            crate::platform::log(&format!("깃털 캡처 판독 결과 {added}개 가져옴"));
+            self.repaint();
+        }
+        added
     }
 
     /// 창을 숨긴 지 `after` 초 → 검색 띠를 버리고 메모리 반납 (다시 열면 바로 다시 만듦)
@@ -1102,6 +1168,7 @@ impl Engine {
                 self.usage.refresh_recent();
             }
             self.maybe_trim(300);
+            self.sync_captures();
             // 접은 이름 띠: 없거나 새로 붙은 항목이 많으면 다시 (검색 때 하나씩 확인할 몫을 줄임)
             if !self.trimmed.load(Ordering::Relaxed) {
                 for s in self.slots.read().clone() {
@@ -1789,8 +1856,8 @@ impl Engine {
     }
 
     /// 내용 결과를 이름 결과에 합침 (같은 파일이면 '제목·내용 모두')
-    /// `cache`: 경로 → (조각 번호, 항목) — 찾는 대로 여러 번 합칠 때 다시 찾지 않게
-    fn merge_content(&self, res: &mut SearchRes, chits: Vec<ContentHit>, q: &Query, now: u32, cache: &mut HashMap<String, Option<(usize, u32)>>) {
+    /// `cache`: 경로 → (조각 id, 항목) — 찾는 대로 여러 번 합칠 때 다시 찾지 않게
+    fn merge_content(&self, res: &mut SearchRes, chits: Vec<ContentHit>, q: &Query, now: u32, cache: &mut HashMap<String, Option<(u16, u32)>>) {
         let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
         let guards: Vec<_> = slots.iter().map(|s| (s.id, s.seg.read())).collect();
         let mut pos: HashMap<(u16, u32), usize> = HashMap::with_capacity(res.hits.len());
@@ -1814,9 +1881,14 @@ impl Engine {
                         }
                     }
                 }
-                best
+                best.map(|(k, i)| (guards[k].0, i))
             });
-            let Some((k, idx)) = best else { continue };
+            // 그사이 위치 목록이 바뀌었을 수 있어 조각은 id 로 다시 찾음
+            let Some((sid0, idx)) = best else { continue };
+            let Some(k) = guards.iter().position(|(id, _)| *id == sid0) else { continue };
+            if idx as usize >= guards[k].1.len() {
+                continue;
+            }
             let (sid, g) = (&guards[k].0, &guards[k].1);
             if !f.slots.is_empty() && !f.slots.contains(sid) {
                 continue;
@@ -1931,7 +2003,51 @@ mod tests {
         assert_eq!(eng.query_sync("seed lab", true, false).hits.len(), 1);
         eng.set_visible(true);
         assert!(wait(&|| eng.fold_bytes() > 0), "다시 열면 다시 만듦");
-        // (내용 검색은 작업 프로세스가 필요해 윈도 자동 시험에서)
+        // 깃털 캡처 공용 색인 → 내용 색인 (저장 폴더 설정·판독 차례와 상관없이 그림 글자로 찾음)
+        let cap = docs.join("캡처 2026-12-08.png");
+        std::fs::write(&cap, vec![0u8; 9000]).unwrap(); // 판독 대상 크기(20KB)보다 작음 → 깃털파인더가 스스로 읽지 않음
+        let cdb = base.join("image-text.db");
+        std::env::set_var("FF_IMAGE_INDEX", &cdb);
+        {
+            // 깃털 캡처가 만드는 것과 같은 표 (feather-capture src/index.cpp)
+            let c = rusqlite::Connection::open(&cdb).unwrap();
+            c.execute_batch(
+                "CREATE TABLE images(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE COLLATE NOCASE, size INTEGER DEFAULT 0, mtime INTEGER DEFAULT 0,
+                  width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, captured_at INTEGER DEFAULT 0, app TEXT DEFAULT '', title TEXT DEFAULT '',
+                  url TEXT DEFAULT '', source TEXT DEFAULT '', ocr_state INTEGER DEFAULT 0, ocr_lang TEXT DEFAULT '', text TEXT DEFAULT '',
+                  words TEXT DEFAULT '', original TEXT DEFAULT '', sha256 TEXT DEFAULT '');
+                 CREATE VIRTUAL TABLE images_fts USING fts5(text, title, app, url, path, content='images', content_rowid='id', tokenize='trigram');
+                 CREATE TRIGGER images_ai AFTER INSERT ON images BEGIN
+                   INSERT INTO images_fts(rowid,text,title,app,url,path) VALUES(new.id,new.text,new.title,new.app,new.url,new.path); END;",
+            )
+            .unwrap();
+            let md = std::fs::metadata(&cap).unwrap();
+            let ms = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+            let words = r#"{"v":1,"lang":"ko","w":[[1,2,30,12,0,"회의"],[32,2,60,12,0,"자료"],[1,20,40,30,1,"씨드-랩"]]}"#;
+            c.execute(
+                "INSERT INTO images(path,size,mtime,captured_at,app,source,ocr_state,text,words) VALUES(?1,?2,?3,?3,'chrome','feather-capture',1,?4,?5)",
+                rusqlite::params![cap.to_string_lossy(), md.len() as i64, ms, "회의 자료\n씨드-랩 운영", words],
+            )
+            .unwrap();
+            // 판독이 안 끝난 것은 가져오지 않음
+            c.execute("INSERT INTO images(path,size,mtime,ocr_state,text) VALUES('/없는/그림.png',1,1,0,'씨드랩')", []).unwrap();
+        }
+        // 파일 쪽에서 바로 읽기 (작업 프로세스가 쓰는 것) + 형광펜용 낱말 자리·출처
+        let md = std::fs::metadata(&cap).unwrap();
+        let secs = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        assert_eq!(ocr::from_shared_index(&cap.to_string_lossy(), md.len(), secs).as_deref(), Some("회의 자료\n씨드-랩 운영"));
+        assert!(ocr::from_shared_index(&cap.to_string_lossy(), md.len() + 1, secs).is_none(), "파일이 바뀌었으면 쓰지 않음");
+        let cd = ocr::capture_data(&cap).expect("공용 색인의 낱말 자리");
+        assert!(cd.from_capture && cd.app == "chrome" && cd.words.len() == 3);
+        // 이름 색인에 들어온 뒤 가져옴
+        assert!(wait(&|| eng.query_sync("캡처 2026", true, false).hits.len() == 1), "캡처 파일 이름 색인");
+        assert_eq!(eng.sync_captures(), 1);
+        assert_eq!(eng.sync_captures(), 0, "바뀐 것이 없으면 다시 보지 않음");
+        let r = eng.query_sync("씨드랩", true, true);
+        assert_eq!(r.contents.len(), 1, "그림 속 글자로 찾음 (붙임표 무시)");
+        assert_eq!(r.contents[0].src, src::OCR);
+        assert!(r.hits.iter().any(|h| h.m & crate::search::M_CONTENT != 0));
+        std::env::remove_var("FF_IMAGE_INDEX");
         eng.shutdown();
         std::env::remove_var("FF_DATA");
         std::env::remove_var("FF_ROOT");

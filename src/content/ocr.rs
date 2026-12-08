@@ -184,6 +184,36 @@ pub fn from_shared_index(path: &str, size: u64, mtime_secs: u32) -> Option<Strin
     Some(text)
 }
 
+/// 공용 색인에서 판독이 끝난 그림 목록 (경로, 크기, 고친 시각 밀리초)과 지금 상태 — 지난번(`last`)과 같으면 None
+pub fn shared_index_done(last: (i64, i64, i64)) -> Option<((i64, i64, i64), Vec<(String, u64, i64)>)> {
+    let db = shared_index_path()?;
+    if !db.exists() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_secs(3)).ok()?;
+    // 바뀐 것이 없으면 바로 끝 (개수·가장 큰 번호·고친 시각 합)
+    let now: (i64, i64, i64) = conn
+        .query_row("SELECT count(*), coalesce(max(id), 0), coalesce(sum(mtime % 1000000007), 0) FROM images WHERE ocr_state = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .ok()?;
+    if now == last {
+        return None;
+    }
+    let mut st = conn.prepare("SELECT path, size, mtime FROM images WHERE ocr_state = 1 AND length(text) > 0").ok()?;
+    let rows: Vec<(String, u64, i64)> = st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?)))
+        .ok()?
+        .flatten()
+        .collect();
+    Some((now, rows))
+}
+
 // ───────────── 그림 미리보기용: 낱말 자리와 찍을 때 정보 ─────────────
 
 /// 판독한 낱말 하나 (그림 점 좌표)

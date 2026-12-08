@@ -377,6 +377,70 @@ mod tests {
     }
 
     /// 100만 개 속도 확인: cargo test --release bench_million -- --nocapture --ignored
+    /// 위쪽만 줄 세우기 = 다 줄 세운 것의 앞부분, 보이는 항목 띠 = 띠 없이 찾은 결과
+    #[test]
+    fn top_sort_and_band_match_full() {
+        let mut s = Segment::new(if cfg!(windows) { "C:\\" } else { "/" });
+        let words = ["보고서", "seed", "lab", "계획", "최종", "data", "사진"];
+        let mut x = 99u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut dirs = vec![0u32];
+        for k in 0..20_000u32 {
+            let p = dirs[rnd(dirs.len() as u64) as usize];
+            let is_dir = k % 9 == 0;
+            let name = format!("{} {}_{}{}", words[rnd(7) as usize], words[rnd(7) as usize], k % 97, if is_dir { "" } else { ".hwp" });
+            let i = s.add(p, &RawEntry { name, flags: if is_dir { fl::DIR } else { 0 }, size: rnd(1000), mtime: rnd(100) as u32 });
+            if is_dir {
+                dirs.push(i);
+            }
+            if rnd(4) == 0 {
+                s.flags[i as usize] |= fl::SYSAREA;
+            }
+        }
+        // 몇 개는 지움
+        for i in (5..20_000).step_by(37) {
+            s.remove(i);
+        }
+        let segs = [(0u16, &s)];
+        let q = Query::parse("보고서", true);
+        let f = Filter::default();
+        let plain = search_names(&segs, &q, &f, 1000, None);
+        s.fold.set(false, std::sync::Arc::new(crate::fold::Fold::build(&s, false)));
+        // 띠를 만든 뒤 붙은 항목도 찾아야 함
+        let late = s.add(0, &RawEntry { name: "늦게 온 보고서.hwp".into(), flags: 0, size: 1, mtime: 1 });
+        let segs = [(0u16, &s)];
+        let banded = search_names(&segs, &q, &f, 1000, None);
+        let ids = |v: &[Hit]| {
+            let mut a: Vec<u32> = v.iter().map(|h| h.idx).collect();
+            a.sort_unstable();
+            a
+        };
+        let mut want = ids(&plain);
+        want.push(late);
+        want.sort_unstable();
+        assert_eq!(ids(&banded), want);
+        // 시스템 파일까지 — 전체 띠
+        let fa = Filter { show_system: true, ..Default::default() };
+        let all_banded = search_names(&segs, &q, &fa, 1000, None);
+        s.fold.clear();
+        let segs = [(0u16, &s)];
+        assert_eq!(ids(&all_banded), ids(&search_names(&segs, &q, &fa, 1000, None)));
+        for by in [SortBy::Relevance, SortBy::Date, SortBy::Size, SortBy::Name] {
+            let mut full = banded.clone();
+            sort_hits(&mut full, by, &|_| Some(&s));
+            let mut top = banded.clone();
+            sort_top(&mut top, by, &|_| Some(&s), 100);
+            let a: Vec<(u32, i32)> = full[..100].iter().map(|h| (h.idx, h.score)).collect();
+            let b: Vec<(u32, i32)> = top[..100].iter().map(|h| (h.idx, h.score)).collect();
+            assert_eq!(a, b, "{by:?}");
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_million() {

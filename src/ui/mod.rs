@@ -1296,7 +1296,6 @@ impl App {
         }
         let mut items: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
         let mut title = String::new();
-        let mut head = false;
         match &data {
             Some(d) if !d.passages.is_empty() => {
                 let what = if d.src == crate::content::src::OCR { "그림 속 글자에서" } else { "문서에서" };
@@ -1306,7 +1305,6 @@ impl App {
             Some(d) if d.indexed && !d.head.is_empty() => {
                 title = if d.src == crate::content::src::OCR { "그림 속 글자".into() } else { "내용 첫머리".into() };
                 items = vec![(d.head.clone(), Vec::new())];
-                head = true;
             }
             Some(_) => {}
             None => {
@@ -1329,7 +1327,7 @@ impl App {
         egui::ScrollArea::vertical().id_salt(("pane-text", row.path.clone())).auto_shrink([false, false]).show(&mut cui, |ui| {
             let tw = w - 24.0;
             for (text, marks) in &items {
-                let mut job = marked_job(text, marks, theme::body(13.0), theme::bold(13.0), if head { p.text2 } else { p.text2 }, p.text, Some(p.mark_bg), tw);
+                let mut job = marked_job(text, marks, theme::body(13.0), theme::bold(13.0), p.text2, p.text, Some(p.mark_bg), tw);
                 job.wrap.max_rows = usize::MAX;
                 job.wrap.break_anywhere = false;
                 let g = ui.painter().layout_job(job);

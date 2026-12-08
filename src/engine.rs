@@ -829,6 +829,18 @@ impl Engine {
         }
     }
 
+    /// 창을 숨긴 지 `after` 초 → 검색 띠를 버리고 메모리 반납 (다시 열면 바로 다시 만듦)
+    fn maybe_trim(&self, after: u64) {
+        let hidden = !self.visible.load(Ordering::Relaxed);
+        if hidden && !self.trimmed.load(Ordering::Relaxed) && now_secs().saturating_sub(self.hidden_at.load(Ordering::Relaxed)) >= after {
+            self.trimmed.store(true, Ordering::Relaxed);
+            for s in self.slots.read().iter() {
+                s.seg.read().fold.clear();
+            }
+            crate::platform::trim_memory();
+        }
+    }
+
     /// 검색 띠가 쓰는 메모리 (바이트)
     pub fn fold_bytes(&self) -> usize {
         self.slots.read().iter().map(|s| s.seg.read().fold.bytes()).sum()
@@ -1086,15 +1098,7 @@ impl Engine {
             if tick % 10 == 0 {
                 self.usage.refresh_recent();
             }
-            // 창을 숨긴 지 5분 → 검색 띠를 버리고 메모리 반납 (다시 열면 바로 다시 만듦)
-            let hidden = !self.visible.load(Ordering::Relaxed);
-            if hidden && !self.trimmed.load(Ordering::Relaxed) && now_secs().saturating_sub(self.hidden_at.load(Ordering::Relaxed)) >= 300 {
-                self.trimmed.store(true, Ordering::Relaxed);
-                for s in self.slots.read().iter() {
-                    s.seg.read().fold.clear();
-                }
-                crate::platform::trim_memory();
-            }
+            self.maybe_trim(300);
             // 접은 이름 띠: 없거나 새로 붙은 항목이 많으면 다시 (검색 때 하나씩 확인할 몫을 줄임)
             if !self.trimmed.load(Ordering::Relaxed) {
                 for s in self.slots.read().clone() {
@@ -1891,5 +1895,43 @@ mod tests {
         assert_eq!(parent_of("/home/x").as_deref(), Some("/home"));
         assert_eq!(parent_of("/home").as_deref(), Some("/"));
         assert!(same_path("C:\\Users\\", "c:\\users") || !cfg!(windows));
+    }
+
+    /// 엔진 전체: 첫 색인 → 검색 띠 → 숨겨 두면 반납 → 다시 열면 다시 만듦
+    #[test]
+    #[cfg(not(windows))]
+    fn engine_fold_lifecycle() {
+        let base = std::env::temp_dir().join(format!("ffeng-{}", std::process::id()));
+        let docs = base.join("docs");
+        std::fs::create_dir_all(docs.join("sub")).unwrap();
+        std::fs::write(docs.join("SEED LAB 운영계획.txt"), "첫 줄\n기술 이전 성과 보고 — seed-lab 운영").unwrap();
+        for i in 0..50 {
+            std::fs::write(docs.join("sub").join(format!("file{i}.txt")), format!("내용 {i}")).unwrap();
+        }
+        std::env::set_var("FF_DATA", base.join("data"));
+        std::env::set_var("FF_ROOT", &docs);
+        let eng = Engine::start();
+        let wait = |f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() && t.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            f()
+        };
+        assert!(wait(&|| eng.slots.read().iter().all(|s| s.state() == SlotState::Ready)), "색인 준비");
+        assert!(wait(&|| eng.fold_bytes() > 0), "검색 띠 만듦");
+        assert_eq!(eng.query_sync("seed lab", true, false).hits.len(), 1);
+        // 숨겨 두면 반납, 그동안도 검색은 됨 (띠 없이)
+        eng.set_visible(false);
+        eng.maybe_trim(0);
+        assert_eq!(eng.fold_bytes(), 0);
+        assert_eq!(eng.query_sync("seed lab", true, false).hits.len(), 1);
+        eng.set_visible(true);
+        assert!(wait(&|| eng.fold_bytes() > 0), "다시 열면 다시 만듦");
+        // (내용 검색은 작업 프로세스가 필요해 윈도 자동 시험에서)
+        eng.shutdown();
+        std::env::remove_var("FF_DATA");
+        std::env::remove_var("FF_ROOT");
+        std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -319,7 +319,8 @@ fn fast_and_engine(dir: &str, files: &[(String, u64, u32)], check: &mut impl FnM
     while eng.fold_bytes() == 0 && t.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    println!("  검색 띠 {} MB · 프로그램 메모리 {:?} MB", eng.fold_bytes() >> 20, crate::platform::mem_usage().map(|m| m >> 20));
+    println!("  검색 띠 {} KB · 프로그램 메모리 {:?} MB", eng.fold_bytes() >> 10, crate::platform::mem_usage().map(|m| m >> 20));
+    check(eng.fold_bytes() > 0, "검색 띠 만듦");
     let mut worst = Duration::ZERO;
     for qs in ["seed lab", "보고서", "ㅅㅇㄱㅎ", "*.dll", "e", "system32 drivers"] {
         let _ = eng.query_sync(qs, true, false);

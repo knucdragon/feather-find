@@ -75,6 +75,8 @@ pub struct Settings {
     pub first_run_done: bool,
     /// 변경 감시가 안 되는 드라이브(네트워크·일부 클라우드)를 다시 훑는 간격(분)
     pub rescan_minutes: u32,
+    /// OpenGL 대신 DirectX 로 그림 (OpenGL 2.0 이 없는 PC에서 처음 한 번 실패하면 저절로 켜짐)
+    pub directx: bool,
     /// 창 크기
     pub win_w: f32,
     pub win_h: f32,
@@ -103,6 +105,7 @@ impl Default for Settings {
             autostart: true,
             first_run_done: false,
             rescan_minutes: 30,
+            directx: false,
             win_w: 980.0,
             win_h: 720.0,
         }

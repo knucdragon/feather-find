@@ -397,6 +397,10 @@ fn shared_index_row(path: &Path) -> Option<CaptureData> {
     })
 }
 
+/// FF_IMAGE_INDEX 를 바꾸는 시험끼리 겹치지 않게 (엔진 시험도 함께 씀)
+#[cfg(test)]
+pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn shared_index_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("FF_IMAGE_INDEX") {
         return Some(p.into());
@@ -797,8 +801,7 @@ mod tests {
         assert!(super::words_json("ko", &[]).is_none());
     }
 
-    /// FF_IMAGE_INDEX 를 바꾸는 시험끼리 겹치지 않게
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TEST_ENV_LOCK as ENV_LOCK;
 
     /// 깃털 캡처 0.1.6이 윈도에서 실제로 만든 PNG·JPG·공용 색인 (tests/fixtures/capture)
     #[test]

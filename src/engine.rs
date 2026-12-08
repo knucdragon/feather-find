@@ -841,11 +841,9 @@ impl Engine {
     /// — 저장 폴더의 '내용' 설정이나 판독 차례와 상관없이 캡처 글자로 곧바로 찾게.
     ///   이름 색인에 있는 파일(켠 위치·제외 안 한 곳·시스템 영역 아님)만, 파일이 기록과 같을 때만
     fn sync_captures(&self) -> usize {
-        {
-            let st = self.settings.read();
-            if !st.content_index || !st.ocr {
-                return 0;
-            }
+        // ('글자 판독'을 꺼도 깃털 캡처가 읽어 둔 글자는 가져옴 — 스스로 판독만 쉼)
+        if !self.settings.read().content_index {
+            return 0;
         }
         let last = *self.capture_sig.lock();
         let Some((sig, rows)) = ocr::shared_index_done(last) else { return 0 };
@@ -2012,6 +2010,7 @@ mod tests {
         let cap = docs.join("캡처 2026-12-08.png");
         std::fs::write(&cap, vec![0u8; 9000]).unwrap(); // 판독 대상 크기(20KB)보다 작음 → 깃털파인더가 스스로 읽지 않음
         let cdb = base.join("image-text.db");
+        let _env = ocr::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("FF_IMAGE_INDEX", &cdb);
         {
             // 깃털 캡처가 만드는 것과 같은 표 (feather-capture src/index.cpp)

@@ -39,6 +39,16 @@ fn app_icon() -> egui::IconData {
     egui::IconData { rgba, width: px, height: px }
 }
 
+/// 화면 그리기: 보통은 OpenGL(가벼움), OpenGL 2.0 이 없는 PC는 DirectX
+fn renderer(directx: bool) -> eframe::Renderer {
+    #[cfg(windows)]
+    if directx {
+        return eframe::Renderer::Wgpu;
+    }
+    let _ = directx;
+    eframe::Renderer::Glow
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // 개발용: 문서에서 뽑은 글자 보기
@@ -102,6 +112,10 @@ fn main() {
             }
             std::env::set_var("FF_QUERY", &q);
         }
+        // OpenGL 이 안 돼 DirectX 로 다시 띄운 것: 앞의 것이 끝나기를 기다림
+        if args.iter().any(|a| a == "--relaunch") {
+            win::wait_exit(8000);
+        }
         if !win::single_instance(!background) {
             return;
         }
@@ -123,14 +137,37 @@ fn main() {
             .with_resizable(true)
             .with_visible(!background)
             .with_icon(Arc::new(app_icon())),
-        renderer: eframe::Renderer::Glow,
+        renderer: renderer(st.directx),
         centered: true,
         ..Default::default()
+    };
+    #[cfg(windows)]
+    let opts = {
+        let mut o = opts;
+        // 노트북에서 따로 붙은 그래픽 카드를 깨우지 않게
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut o.wgpu_options.wgpu_setup {
+            c.power_preference = wgpu::PowerPreference::LowPower;
+        }
+        o
     };
     let e2 = eng.clone();
     let r = eframe::run_native("깃털파인더", opts, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, e2)))));
     if let Err(e) = r {
         platform::log(&format!("화면을 띄우지 못함: {e}"));
+        // OpenGL 2.0 이 없는 PC → 다음부터 DirectX 로 그리고, 지금 바로 다시 띄움
+        #[cfg(windows)]
+        if !st.directx {
+            eng.update_settings(|s| s.directx = true);
+            eng.shutdown();
+            win::remove_tray();
+            let mut a: Vec<String> = args.iter().skip(1).filter(|a| a.as_str() != "--relaunch").cloned().collect();
+            a.push("--relaunch".into());
+            if let Ok(exe) = std::env::current_exe() {
+                let ok = std::process::Command::new(exe).args(&a).spawn().is_ok();
+                platform::log(&format!("DirectX 로 다시 띄움: {ok}"));
+            }
+            return;
+        }
     }
     eng.shutdown();
     #[cfg(windows)]

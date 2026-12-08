@@ -858,21 +858,20 @@ impl Engine {
             let secs = mtime_ms.div_euclid(1000);
             // 이름 색인에 있는 파일만 (가장 긴 뿌리)
             let Some(slot) = slots.iter().filter(|s| s.seg.read().relative(&path).is_some()).max_by_key(|s| s.path.len()) else { continue };
-            let visible = {
+            // 이름 색인의 경로로 (대소문자가 달라도 같은 파일 하나로)
+            let canon = {
                 let g = slot.seg.read();
-                g.lookup(&path).map(|i| i != 0 && !g.is_dead(i) && !fl::sys_hidden(g.flags[i as usize])).unwrap_or(false)
+                g.lookup(&path).filter(|&i| i != 0 && !g.is_dead(i) && !fl::sys_hidden(g.flags[i as usize])).map(|i| g.path_of(i))
             };
-            if !visible {
-                continue;
-            }
+            let Some(canon) = canon else { continue };
             // 이미 같은 판의 그림 글자가 있으면 건너뜀
-            let have = self.store_w.lock().as_ref().and_then(|s| s.lookup(&path));
+            let have = self.store_w.lock().as_ref().and_then(|s| s.lookup(&canon));
             if let Some((_, sz, mt, _, sr)) = have {
                 if sz == size && (mt as i64 - secs).abs() <= 2 && sr == src::OCR {
                     continue;
                 }
             }
-            let Some(e) = scan::stat_path(&path) else { continue };
+            let Some(e) = scan::stat_path(&canon) else { continue };
             if e.size != size || (e.mtime as i64 - secs).abs() > 2 {
                 continue;
             }
@@ -882,7 +881,7 @@ impl Engine {
                 continue;
             }
             if let Some(s) = self.store_w.lock().as_ref() {
-                if s.put(&path, e.size, e.mtime, content::ST_OK, &text, "", src::OCR).is_ok() {
+                if s.put(&canon, e.size, e.mtime, content::ST_OK, &text, "", src::OCR).is_ok() {
                     added += 1;
                 }
             }
@@ -1867,6 +1866,7 @@ impl Engine {
         let f = &res.filter;
         let mut kept = Vec::new();
         let mut fresh: Vec<Hit> = Vec::new();
+        let mut seen: HashSet<(u16, u32)> = HashSet::new();
         for ch in chits {
             // 가장 긴 뿌리 경로에 속하는 조각
             let best = *cache.entry(ch.path.clone()).or_insert_with(|| {
@@ -1904,6 +1904,10 @@ impl Engine {
                 continue;
             }
             if !q.exts.is_empty() && !crate::query::ext_matches(g.name(idx), &q.exts) {
+                continue;
+            }
+            // 같은 파일이 두 번 오면 (경로 대소문자만 다른 옛 기록 등) 한 줄로
+            if !seen.insert((*sid, idx)) {
                 continue;
             }
             kept.push(ch);

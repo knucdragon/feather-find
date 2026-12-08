@@ -406,9 +406,29 @@ mod tests {
         for i in (5..20_000).step_by(37) {
             s.remove(i);
         }
+        // 여러 꼴의 검색어: 띠로 찾은 것 = 띠 없이 찾은 것
+        let qs = [("seed lab", true), ("SEED_LAB", true), ("ㅂㄱㅅ", true), ("보ㄱ", true), ("*.hwp", true), ("data_9*", true), ("보고 최종", false), ("lab -seed", false), ("계획 ext:hwp", true), ("사진 data", true)];
+        let f = Filter::default();
+        let before: Vec<Vec<u32>> = qs
+            .iter()
+            .map(|(t, ph)| {
+                let segs = [(0u16, &s)];
+                let mut v: Vec<u32> = search_names(&segs, &Query::parse(t, *ph), &f, 1000, None).iter().map(|h| h.idx).collect();
+                v.sort_unstable();
+                v
+            })
+            .collect();
+        s.fold.set(false, std::sync::Arc::new(crate::fold::Fold::build(&s, false)));
+        for (k, (t, ph)) in qs.iter().enumerate() {
+            let segs = [(0u16, &s)];
+            let mut v: Vec<u32> = search_names(&segs, &Query::parse(t, *ph), &f, 1000, None).iter().map(|h| h.idx).collect();
+            v.sort_unstable();
+            assert_eq!(v, before[k], "{t}");
+            assert!(*t == "lab -seed" || !v.is_empty() || t.starts_with("data_9"), "{t}: 결과가 있어야 시험이 됨");
+        }
+        s.fold.clear();
         let segs = [(0u16, &s)];
         let q = Query::parse("보고서", true);
-        let f = Filter::default();
         let plain = search_names(&segs, &q, &f, 1000, None);
         s.fold.set(false, std::sync::Arc::new(crate::fold::Fold::build(&s, false)));
         // 띠를 만든 뒤 붙은 항목도 찾아야 함

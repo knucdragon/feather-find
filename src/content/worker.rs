@@ -204,19 +204,8 @@ fn text_job(path: &std::path::Path) -> Result<Out, String> {
     use super::ocr;
     let ext = ext_of(path);
     if ocr::is_image_ext(&ext) {
-        if let Some(t) = ocr::embedded(path) {
+        if let Some(t) = ocr::from_capture(path) {
             return Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words: None });
-        }
-        if let Ok(md) = std::fs::metadata(path) {
-            let mt = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as u32)
-                .unwrap_or(0);
-            if let Some(t) = ocr::from_shared_index(&path.to_string_lossy(), md.len(), mt) {
-                return Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words: None });
-            }
         }
         return Ok(Out { kind: OutKind::NeedOcr, text: String::new(), words: None });
     }
@@ -233,6 +222,16 @@ fn text_job(path: &std::path::Path) -> Result<Out, String> {
 fn ocr_job(path: &std::path::Path, budget: Duration) -> Result<Out, String> {
     use super::ocr;
     let is_pdf = ext_of(path) == "pdf";
+    if !is_pdf {
+        // 기다리는 사이 깃털 캡처가 읽어 두었으면 그것을 씀 (같은 그림을 두 번 판독하지 않음)
+        if let Some(t) = ocr::from_capture(path) {
+            return Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words: None });
+        }
+        // 아이콘 크기의 작은 그림은 스스로 판독하지 않음 (깃털 캡처가 읽어 둔 것만)
+        if std::fs::metadata(path).map(|m| m.len() < ocr::MIN_IMAGE_BYTES).unwrap_or(false) {
+            return Ok(Out { kind: OutKind::Doc, text: String::new(), words: None });
+        }
+    }
     let r = if is_pdf { ocr::pdf(path, budget).map(|t| (t, None)) } else { ocr::image(path) };
     match r {
         Ok((t, words)) => Ok(Out { kind: OutKind::Ocr, text: tidy(&t), words }),

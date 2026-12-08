@@ -183,6 +183,43 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
+    // 8-1) 깃털 캡처가 윈도에서 실제로 만든 표본 (CI가 tests/fixtures/capture 를 시험 폴더의 capture 로 복사)
+    //      그림 안 기록(PNG·JPG) · 공용 색인(닫힌 WAL DB를 읽기 전용으로, 짧은 이름 경로 → 이름·크기·시각) · 작업 프로세스 길
+    let cdir = scan::join(dir, "capture");
+    let cdb = scan::join(&cdir, "image-text.db");
+    if std::path::Path::new(&cdb).exists() {
+        let names = ["2026-12-08_024943_interop (2).png", "2026-12-08_024943_interop (2).jpg", "2026-12-08_024943_interop (2).bmp"];
+        let bmp = scan::join(&cdir, names[2]);
+        let _ = std::fs::File::create(&bmp).and_then(|f| f.set_len(1_728_054));
+        if let Ok(c) = rusqlite::Connection::open_with_flags(&cdb, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            for n in names {
+                let mt: Option<i64> = c.query_row("SELECT mtime FROM images WHERE path LIKE ?1", [format!("%{n}")], |r| r.get(0)).ok();
+                if let Some(mt) = mt {
+                    let t = std::time::UNIX_EPOCH + Duration::from_millis(mt as u64);
+                    let _ = std::fs::OpenOptions::new().write(true).open(scan::join(&cdir, n)).and_then(|f| f.set_modified(t));
+                }
+            }
+        }
+        std::env::set_var("FF_IMAGE_INDEX", &cdb);
+        let mut w2 = Worker::spawn();
+        if let Ok(w2) = w2.as_mut() {
+            let mut ok = 0;
+            for n in names {
+                let o = w2.run(Job::Text, &scan::join(&cdir, n), Duration::from_secs(30));
+                let good = o.as_ref().map(|o| o.kind == OutKind::Ocr && o.text.contains("FEATHER CAPTURE 2026")).unwrap_or(false);
+                println!("  깃털 캡처 표본 {n} → {}", if good { "읽음" } else { "못 읽음" });
+                ok += good as i32;
+            }
+            check(ok == 3, "깃털 캡처 실제 표본 PNG·JPG·BMP 글자 (그림 안 기록·공용 색인)");
+            // 판독 일감이 와도 깃털 캡처가 읽어 둔 것을 씀 (스스로 다시 판독하지 않음)
+            let o = w2.run(Job::Ocr, &bmp, Duration::from_secs(30));
+            check(o.map(|o| o.kind == OutKind::Ocr && o.words.is_none() && o.text.contains("FEATHER")).unwrap_or(false), "판독 전에 깃털 캡처 기록 먼저 봄");
+        }
+        let d = content::ocr::capture_data(std::path::Path::new(&bmp));
+        check(d.map(|d| d.words.len() >= 10 && d.from_capture && d.title.contains("\"따옴표\" & <꺾쇠>")).unwrap_or(false), "깃털 캡처 실제 표본 낱말 자리·출처");
+        std::env::remove_var("FF_IMAGE_INDEX");
+    }
+
     // 9) 고속 색인 도우미 (CI 서버는 관리자) + 10) 엔진 전체: 고속 색인 → 끄고 바꾸고 켜면 변경 기록으로 따라잡기 → 탐색기 통로 검색
     #[cfg(windows)]
     fast_and_engine(dir, &docs_dir_files(dir), &mut check);

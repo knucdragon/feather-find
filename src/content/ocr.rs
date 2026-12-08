@@ -13,8 +13,10 @@ use std::path::Path;
 /// 판독할 그림 확장자
 pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "jfif", "bmp", "gif", "tif", "tiff", "webp", "heic", "heif"];
 
-/// 너무 작은 그림(아이콘·단추)은 판독하지 않음
+/// 너무 작은 그림(아이콘·단추)은 판독하지 않음 — 깃털 캡처가 읽어 둔 것만 가져옴
 pub const MIN_IMAGE_BYTES: u64 = 20 * 1024;
+/// 이보다 작으면 아예 보지 않음 (한 줄짜리 작은 캡처도 1KB는 넘음)
+pub const TINY_IMAGE_BYTES: u64 = 512;
 /// 너무 큰 그림(사진 원본 등)은 판독하지 않음
 pub const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
 /// 스캔 PDF에서 판독할 최대 쪽 수
@@ -158,8 +160,61 @@ pub fn words_to_text(json: &str) -> Option<String> {
     Some(out)
 }
 
+/// 깃털 캡처가 읽어 둔 글자: 그림 안 기록 → 공용 색인 (파일이 그대로일 때만)
+pub fn from_capture(path: &Path) -> Option<String> {
+    if let Some(t) = embedded(path) {
+        return Some(t);
+    }
+    let md = std::fs::metadata(path).ok()?;
+    let mt = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as u32;
+    from_shared_index(&path.to_string_lossy(), md.len(), mt)
+}
+
 /// 깃털x 공용 그림 글자 색인에서 찾음 (크기·고친 시각이 같을 때만)
 pub fn from_shared_index(path: &str, size: u64, mtime_secs: u32) -> Option<String> {
+    let r = shared_lookup(path, size, mtime_secs as i64)?;
+    (r.state == 1 && r.same).then_some(r.text)
+}
+
+/// 공용 색인의 한 줄
+struct SharedRow {
+    text: String,
+    words: String,
+    app: String,
+    title: String,
+    url: String,
+    captured_at: i64,
+    source: String,
+    state: i64,
+    /// 크기·고친 시각이 지금 파일과 같음 (다르면 글자·낱말 자리를 쓰지 않음)
+    same: bool,
+}
+
+const SHARED_COLS: &str = "text, words, app, title, url, captured_at, source, size, mtime, ocr_state, path";
+
+fn shared_row(r: &rusqlite::Row) -> rusqlite::Result<(SharedRow, i64, i64, String)> {
+    let s = |i: usize| -> rusqlite::Result<String> { Ok(r.get::<_, Option<String>>(i)?.unwrap_or_default()) };
+    Ok((
+        SharedRow {
+            text: s(0)?,
+            words: s(1)?,
+            app: s(2)?,
+            title: s(3)?,
+            url: s(4)?,
+            captured_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            source: s(6)?,
+            state: r.get::<_, Option<i64>>(9)?.unwrap_or(0),
+            same: false,
+        },
+        r.get::<_, Option<i64>>(7)?.unwrap_or(-1),
+        r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+        s(10)?,
+    ))
+}
+
+/// 공용 색인에서 그림 찾기: 같은 경로 → 없으면 같은 이름·크기·고친 시각
+/// (깃털 캡처가 짧은 이름(8.3)으로 기록했거나, 캡처를 다른 폴더로 옮긴 경우)
+fn shared_lookup(path: &str, size: u64, mtime_secs: i64) -> Option<SharedRow> {
     let db = shared_index_path()?;
     if !db.exists() {
         return None;
@@ -170,18 +225,29 @@ pub fn from_shared_index(path: &str, size: u64, mtime_secs: u32) -> Option<Strin
     )
     .ok()?;
     conn.busy_timeout(std::time::Duration::from_secs(3)).ok()?;
-    let (text, sz, mt): (String, i64, i64) = conn
-        .query_row(
-            "SELECT text, size, mtime FROM images WHERE path = ?1 COLLATE NOCASE AND ocr_state = 1",
-            [path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok()?;
-    let secs = mt.div_euclid(1000);
-    if sz as u64 != size || (secs - mtime_secs as i64).abs() > 2 {
-        return None;
+    let same = |sz: i64, mt: i64| sz >= 0 && sz as u64 == size && (mt.div_euclid(1000) - mtime_secs).abs() <= 2;
+    let exact = conn
+        .query_row(&format!("SELECT {SHARED_COLS} FROM images WHERE path = ?1 COLLATE NOCASE"), [path], shared_row)
+        .ok();
+    if let Some((mut r, sz, mt, _)) = exact {
+        r.same = same(sz, mt);
+        return Some(r);
     }
-    Some(text)
+    let name = path.rsplit(['\\', '/']).next().filter(|n| !n.is_empty())?;
+    let pat = format!("%{}", name.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
+    let mut st = conn
+        .prepare(&format!("SELECT {SHARED_COLS} FROM images WHERE path LIKE ?1 ESCAPE '!' AND size = ?2 LIMIT 50"))
+        .ok()?;
+    let rows = st.query_map(rusqlite::params![pat, size as i64], shared_row).ok()?;
+    let lname = name.to_lowercase();
+    for (mut r, sz, mt, p) in rows.flatten() {
+        let pn = p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+        if pn == lname && same(sz, mt) {
+            r.same = true;
+            return Some(r);
+        }
+    }
+    None
 }
 
 /// 공용 색인에서 판독이 끝난 그림 목록 (경로, 크기, 고친 시각 밀리초)과 지금 상태 — 지난번(`last`)과 같으면 None
@@ -315,48 +381,19 @@ pub fn capture_data(path: &Path) -> Option<CaptureData> {
     Some(d)
 }
 
-/// 공용 색인의 한 줄 (크기·고친 시각이 파일과 같을 때만 — 다르면 낱말 자리가 맞지 않음)
+/// 공용 색인의 정보 (낱말 자리는 크기·고친 시각이 파일과 같을 때만 — 다르면 자리가 맞지 않음)
 fn shared_index_row(path: &Path) -> Option<CaptureData> {
-    let db = shared_index_path()?;
-    if !db.exists() {
-        return None;
-    }
     let md = std::fs::metadata(path).ok()?;
     let mt = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    let conn = rusqlite::Connection::open_with_flags(
-        &db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(std::time::Duration::from_secs(2)).ok()?;
-    let (words, app, title, url, at, src, sz, mtime, state): (String, String, String, String, i64, String, i64, i64, i64) = conn
-        .query_row(
-            "SELECT words, app, title, url, captured_at, source, size, mtime, ocr_state FROM images WHERE path = ?1 COLLATE NOCASE",
-            [path.to_string_lossy()],
-            |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
-                    r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                ))
-            },
-        )
-        .ok()?;
-    let same = sz as u64 == md.len() && (mtime.div_euclid(1000) - mt).abs() <= 2;
+    let r = shared_lookup(&path.to_string_lossy(), md.len(), mt)?;
     Some(CaptureData {
-        words: if state == 1 && same { parse_words(&words) } else { Vec::new() },
-        app,
-        title,
-        url,
-        time_ms: at,
+        words: if r.state == 1 && r.same { parse_words(&r.words) } else { Vec::new() },
+        app: r.app,
+        title: r.title,
+        url: r.url,
+        time_ms: r.captured_at,
         // 깃털 캡처가 찍은 것 (폴더에서 찾아 판독만 한 그림은 'folder')
-        from_capture: src.starts_with("feather-capture"),
+        from_capture: r.source.starts_with("feather-capture"),
     })
 }
 
@@ -758,6 +795,154 @@ mod tests {
         assert_eq!((back[0].l, back[0].r), (10.0, 61.0));
         assert_eq!(words_to_text(&j).unwrap(), "따옴표\"와 역빗금\\\nSEED");
         assert!(super::words_json("ko", &[]).is_none());
+    }
+
+    /// FF_IMAGE_INDEX 를 바꾸는 시험끼리 겹치지 않게
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 깃털 캡처 0.1.6이 윈도에서 실제로 만든 PNG·JPG·공용 색인 (tests/fixtures/capture)
+    #[test]
+    fn real_capture_files() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/capture");
+        let dir = std::env::temp_dir().join(format!("ffreal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("2026-12-08_024943_interop (2).png");
+        let jpg = dir.join("2026-12-08_024943_interop (2).jpg");
+        let bmp = dir.join("2026-12-08_024943_interop (2).bmp");
+        let db = dir.join("image-text.db");
+        for f in [&png, &jpg, &db] {
+            std::fs::copy(src.join(f.file_name().unwrap()), f).unwrap();
+        }
+        // BMP는 같은 크기 파일만 (그림 안 기록이 없어 공용 색인으로만 찾음)
+        std::fs::File::create(&bmp).unwrap().set_len(1_728_054).unwrap();
+        // 고친 시각을 색인에 적힌 값으로 (내려받으며 바뀜)
+        let set_mtime = |p: &Path, ms: i64| {
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64);
+            std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        {
+            let c = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            for f in [&png, &jpg, &bmp] {
+                let name = f.file_name().unwrap().to_string_lossy().to_string();
+                let mt: i64 = c
+                    .query_row("SELECT mtime FROM images WHERE path LIKE ?1", [format!("%{name}")], |r| r.get(0))
+                    .unwrap();
+                set_mtime(f, mt);
+            }
+        }
+        // 그림 안 기록
+        for f in [&png, &jpg] {
+            let t = embedded(f).unwrap();
+            assert!(t.contains("FEATHER CAPTURE 2026"), "{t}");
+            assert!(t.contains("123456-01-234567"), "{t}");
+            let d = capture_data(f).unwrap();
+            assert!(d.words.len() >= 10, "{}", d.words.len());
+            assert!(d.from_capture);
+            assert_eq!(d.app, "interop");
+            let fmt = if f == &png { "PNG" } else { "JPG" };
+            assert_eq!(d.title, format!("연동 표본 {fmt} \"따옴표\" & <꺾쇠>"));
+            assert_eq!(d.url, "https://featherx.example/capture");
+            assert!(d.time_ms > 1_700_000_000_000);
+            // 낱말 자리가 그림(960×600) 안
+            assert!(d.words.iter().all(|w| w.l >= 0.0 && w.r <= 960.0 && w.t >= 0.0 && w.b <= 600.0 && w.l < w.r && w.t < w.b));
+        }
+        std::env::set_var("FF_IMAGE_INDEX", &db);
+        // 공용 색인: 색인에는 짧은 이름(C:\Users\RUNNER~1\…)으로 적혀 있음 → 이름·크기·시각으로 찾음
+        let md = std::fs::metadata(&bmp).unwrap();
+        let mt = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        let t = from_shared_index(&bmp.to_string_lossy(), md.len(), mt).unwrap();
+        assert!(t.contains("FEATHER CAPTURE 2026"), "{t}");
+        assert!(from_shared_index(&bmp.to_string_lossy(), md.len(), mt + 60).is_none(), "고친 시각이 다르면 쓰지 않음");
+        assert!(from_shared_index(&bmp.to_string_lossy(), md.len() - 1, mt).is_none(), "크기가 다르면 쓰지 않음");
+        let d = capture_data(&bmp).unwrap();
+        assert!(d.words.len() >= 10 && d.from_capture && d.app == "interop");
+        assert_eq!(d.title, "연동 표본 BMP \"따옴표\" & <꺾쇠>");
+        // 작업 프로세스가 쓰는 길: 그림 안 기록 → 공용 색인
+        assert!(from_capture(&bmp).unwrap().contains("FEATHER"));
+        assert!(from_capture(&png).unwrap().contains("FEATHER"));
+        // 판독 전(ocr_state=0)인 줄은 쓰지 않음: 같은 폴더의 selftest 캡처
+        let pending = dir.join("2026-12-08_024942_selftest (2).png");
+        std::fs::File::create(&pending).unwrap().set_len(41_141).unwrap();
+        set_mtime(&pending, 1_796_698_182_837);
+        assert!(capture_data(&pending).map(|d| d.words.is_empty()).unwrap_or(true));
+        assert!(from_capture(&pending).is_none());
+        std::env::remove_var("FF_IMAGE_INDEX");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 깃털 캡처의 공용 색인과 똑같이 만든 DB (WAL·FTS5 trigram·트리거, index.cpp 그대로) — 닫아서 -wal·-shm 이 없는 상태로 읽기
+    #[test]
+    fn shared_index_like_capture() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("ffshared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("image-text.db");
+        let img = dir.join("캡처 2026-12-08.png");
+        std::fs::write(&img, png_with_itxt("FeatherX:Source", r#"{"v":1,"source":"feather-capture/steps","app":"hwp","title":"","url":"","time":1}"#)).unwrap();
+        let md = std::fs::metadata(&img).unwrap();
+        let mt_ms = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE IF NOT EXISTS images(
+                  id INTEGER PRIMARY KEY,
+                  path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                  size INTEGER DEFAULT 0, mtime INTEGER DEFAULT 0,
+                  width INTEGER DEFAULT 0, height INTEGER DEFAULT 0,
+                  captured_at INTEGER DEFAULT 0,
+                  app TEXT DEFAULT '', title TEXT DEFAULT '', url TEXT DEFAULT '', source TEXT DEFAULT '',
+                  ocr_state INTEGER DEFAULT 0, ocr_lang TEXT DEFAULT '',
+                  text TEXT DEFAULT '', words TEXT DEFAULT '',
+                  original TEXT DEFAULT '', sha256 TEXT DEFAULT '');
+                 CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
+                  text, title, app, url, path, content='images', content_rowid='id', tokenize='trigram');
+                 CREATE TRIGGER IF NOT EXISTS images_ai AFTER INSERT ON images BEGIN
+                  INSERT INTO images_fts(rowid,text,title,app,url,path) VALUES(new.id,new.text,new.title,new.app,new.url,new.path);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS images_au AFTER UPDATE OF text,title,app,url,path ON images BEGIN
+                  INSERT INTO images_fts(images_fts,rowid,text,title,app,url,path) VALUES('delete',old.id,old.text,old.title,old.app,old.url,old.path);
+                  INSERT INTO images_fts(rowid,text,title,app,url,path) VALUES(new.id,new.text,new.title,new.app,new.url,new.path);
+                 END;",
+            )
+            .unwrap();
+            // 깃털 캡처 순서: 저장 직후 Upsert(판독 기다림) → 판독 끝나면 SetOcr
+            c.execute(
+                "INSERT INTO images(path,size,mtime,width,height,captured_at,app,title,url,source,sha256) VALUES(?1,?2,?3,10,10,1765170000000,'hwp','보고서','','feather-capture/steps','')",
+                rusqlite::params![img.to_string_lossy().to_uppercase(), md.len() as i64, mt_ms],
+            )
+            .unwrap();
+            let words = r#"{"v":1,"lang":"ko","w":[[1,2,30,12,0,"기술"],[32,2,60,12,0,"이전"]]}"#;
+            // 판독 전: ocr_state=0 → 아직 못 씀
+            drop(c);
+            std::env::set_var("FF_IMAGE_INDEX", &db);
+            assert!(from_shared_index(&img.to_string_lossy(), md.len(), (mt_ms / 1000) as u32).is_none());
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute(
+                "UPDATE images SET ocr_state=1, ocr_lang='ko', text='기술 이전', words=?1 WHERE path=?2",
+                rusqlite::params![words, img.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        // 닫은 뒤: -wal·-shm 이 지워진 WAL 모드 DB를 읽기 전용으로
+        assert!(!dir.join("image-text.db-wal").exists());
+        let p = img.to_string_lossy().to_string();
+        assert_eq!(from_shared_index(&p, md.len(), (mt_ms / 1000) as u32).as_deref(), Some("기술 이전"));
+        // 크기가 다르면(그새 바뀐 파일) 쓰지 않음
+        assert!(from_shared_index(&p, md.len() + 1, (mt_ms / 1000) as u32).is_none());
+        let d = capture_data(&img).unwrap();
+        assert_eq!(d.words.len(), 2, "그림 안에 판독 기록이 없으면 공용 색인의 낱말 자리");
+        assert!(d.from_capture);
+        assert_eq!(d.app, "hwp", "출처는 그림 안 기록 우선");
+        // 깃털 캡처가 열어 둔 채로(-wal 있음) 읽기
+        let keep = rusqlite::Connection::open(&db).unwrap();
+        keep.execute("UPDATE images SET title='고침' WHERE id=1", []).unwrap();
+        assert_eq!(from_shared_index(&p, md.len(), (mt_ms / 1000) as u32).as_deref(), Some("기술 이전"));
+        drop(keep);
+        std::env::remove_var("FF_IMAGE_INDEX");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

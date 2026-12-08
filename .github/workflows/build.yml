@@ -88,6 +88,7 @@ jobs:
           if ((Get-WindowsCapability -Online -Name "Language.OCR~~~ko-KR~0.0.1.0").State -eq 'Installed') { $env:FF_REQUIRE_OCR = "1" }
           $dir = Join-Path $env:RUNNER_TEMP "ff 시험"
           python tools/ci_samples.py $dir 2>&1 | Tee-Object -FilePath logs/samples.txt
+          Copy-Item -Recurse -Force tests/fixtures/capture (Join-Path $dir "capture")
           $p = Start-Process dist/FeatherFind.exe -ArgumentList "--selftest", "`"$dir`"" -PassThru -Wait -RedirectStandardOutput logs/selftest.txt -RedirectStandardError logs/selftest-err.txt
           Get-Content logs/selftest.txt -Encoding utf8
           if ($p.ExitCode -ne 0) { throw "자동 시험 실패 ($($p.ExitCode))" }

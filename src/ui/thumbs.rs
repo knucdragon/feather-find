@@ -250,7 +250,7 @@ impl Thumbs {
 /// 그림을 칸에 맞춰 그림. 일치한 낱말은 노란 형광펜
 /// - zoom: 작은 칸 — 검색어가 나온 곳을 크게 당겨 보여 줌
 /// - 아니면 통째로 (긴 그림은 첫 일치 둘레만)
-fn draw_view(painter: &egui::Painter, tiles: &[(TextureHandle, f32, f32)], orig: [f32; 2], words: &[WordBox], hits: &[usize], area: Rect, zoom: bool) {
+fn draw_view(painter: &egui::Painter, tiles: &[(TextureHandle, f32, f32)], orig: [f32; 2], words: &[WordBox], hits: &[Hit], area: Rect, zoom: bool) {
     let [ow, oh] = orig;
     if ow <= 0.0 || oh <= 0.0 {
         return;
@@ -273,28 +273,36 @@ fn draw_view(painter: &egui::Painter, tiles: &[(TextureHandle, f32, f32)], orig:
     }
     let mark = Color32::from_rgba_unmultiplied(0xFF, 0xC8, 0x00, 110);
     let edge = Stroke::new(1.0, Color32::from_rgb(0xFF, 0x9F, 0x00));
-    for &i in hits {
-        let w = &words[i];
-        let r = Rect::from_min_max(
-            egui::pos2(dst.left() + (w.l - src.left()) * k - 1.5, dst.top() + (w.t - src.top()) * k - 1.5),
-            egui::pos2(dst.left() + (w.r - src.left()) * k + 1.5, dst.top() + (w.b - src.top()) * k + 1.5),
+    for h in hits {
+        let w = &words[h.word];
+        let (l, r) = hit_x(w, h);
+        let rc = Rect::from_min_max(
+            egui::pos2(dst.left() + (l - src.left()) * k - 1.5, dst.top() + (w.t - src.top()) * k - 1.5),
+            egui::pos2(dst.left() + (r - src.left()) * k + 1.5, dst.top() + (w.b - src.top()) * k + 1.5),
         )
         .intersect(dst);
-        if r.width() > 0.0 && r.height() > 0.0 {
-            painter.rect_filled(r, 2, mark);
-            painter.rect_stroke(r, 2, edge, StrokeKind::Outside);
+        if rc.width() > 0.0 && rc.height() > 0.0 {
+            painter.rect_filled(rc, 2, mark);
+            painter.rect_stroke(rc, 2, edge, StrokeKind::Outside);
         }
     }
 }
 
+/// 낱말 안에서 칠할 가로 범위 (원본 좌표)
+fn hit_x(w: &WordBox, h: &Hit) -> (f32, f32) {
+    let width = (w.r - w.l).max(1.0);
+    (w.l + width * h.from, w.l + width * h.to)
+}
+
 /// 첫 일치 낱말이 있는 줄의 일치 낱말들을 감싼 네모 (원본 좌표)
-fn focus_of(words: &[WordBox], hits: &[usize]) -> Option<Rect> {
-    let first = *hits.first()?;
-    let line = words[first].line;
+fn focus_of(words: &[WordBox], hits: &[Hit]) -> Option<Rect> {
+    let first = hits.first()?;
+    let line = words[first.word].line;
     let mut r = Rect::NOTHING;
-    for &i in hits.iter().filter(|&&i| words[i].line == line) {
-        let w = &words[i];
-        r = r.union(Rect::from_min_max(egui::pos2(w.l, w.t), egui::pos2(w.r.max(w.l + 1.0), w.b.max(w.t + 1.0))));
+    for h in hits.iter().filter(|h| words[h.word].line == line) {
+        let w = &words[h.word];
+        let (l, x) = hit_x(w, h);
+        r = r.union(Rect::from_min_max(egui::pos2(l, w.t), egui::pos2(x.max(l + 1.0), w.b.max(w.t + 1.0))));
     }
     Some(r)
 }
@@ -306,8 +314,9 @@ pub fn zoom_window(ow: f32, oh: f32, area: Rect, focus: Rect) -> (Rect, Rect) {
     let mut rw = (focus.width() * 2.4).max(ow.min(1200.0) * 0.3).min(ow);
     let mut rh = rw * aspect;
     if rh > oh {
+        // 납작한 그림(한 줄 캡처): 높이는 그림 전체, 너비는 검색어가 다 들어가게
         rh = oh;
-        rw = (rh / aspect).min(ow);
+        rw = (rh / aspect).max(focus.width() * 1.15).min(ow);
     }
     let left = (focus.center().x - rw / 2.0).clamp(0.0, (ow - rw).max(0.0));
     let top = (focus.center().y - rh / 2.0).clamp(0.0, (oh - rh).max(0.0));
@@ -338,33 +347,60 @@ pub fn view_window(ow: f32, oh: f32, area: Rect, focus_y: Option<f32>) -> (Rect,
     (Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(ow, oh)), dst)
 }
 
-fn norm(s: &str) -> Vec<char> {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+/// 형광펜 한 칸: 낱말 번호와 그 낱말 안에서 칠할 부분(0~1, 글자 수 비율)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub word: usize,
+    pub from: f32,
+    pub to: f32,
 }
 
-/// 검색어(띄어쓰기·붙임표 무시)가 걸친 낱말 번호들
+/// 비교용 글자들(글자·숫자만, 소문자)과 각 글자가 원래 낱말의 몇 번째 글자인지
+fn norm_pos(s: &str) -> (Vec<char>, Vec<usize>, usize) {
+    let mut out = Vec::new();
+    let mut pos = Vec::new();
+    let mut n = 0;
+    for (i, c) in s.chars().enumerate() {
+        n = i + 1;
+        if c.is_alphanumeric() {
+            for l in c.to_lowercase() {
+                out.push(l);
+                pos.push(i);
+            }
+        }
+    }
+    (out, pos, n)
+}
+
+/// 검색어 낱말들을 맞춘 자리 (cfg(test) 편의)
 #[cfg(test)]
 pub fn matched(words: &[WordBox], needles: &[String]) -> Vec<usize> {
-    matched_n(words, needles).0
+    matched_n(words, needles).0.iter().map(|h| h.word).collect()
 }
 
-/// (걸친 낱말 번호들, 검색어가 나온 횟수)
-pub fn matched_n(words: &[WordBox], needles: &[String]) -> (Vec<usize>, usize) {
+/// (형광펜 칸들, 검색어가 나온 횟수) — 띄어쓰기·붙임표는 무시하고 낱말에 걸친 부분만 칠함
+pub fn matched_n(words: &[WordBox], needles: &[String]) -> (Vec<Hit>, usize) {
     if words.is_empty() || needles.is_empty() {
         return (Vec::new(), 0);
     }
     let mut chars = Vec::new();
     let mut who = Vec::new();
+    let mut at = Vec::new();
+    let mut lens = Vec::with_capacity(words.len());
     for (i, w) in words.iter().enumerate() {
-        for c in norm(&w.text) {
+        let (cs, ps, n) = norm_pos(&w.text);
+        for (c, p) in cs.into_iter().zip(ps) {
             chars.push(c);
             who.push(i);
+            at.push(p);
         }
+        lens.push(n.max(1));
     }
-    let mut hit = vec![false; words.len()];
+    // 낱말마다 칠할 원래 글자 범위 [처음, 끝)
+    let mut span: Vec<Option<(usize, usize)>> = vec![None; words.len()];
     let mut total = 0;
     for n in needles {
-        let nc = norm(n);
+        let (nc, _, _) = norm_pos(n);
         if nc.is_empty() || nc.len() > chars.len() {
             continue;
         }
@@ -372,8 +408,12 @@ pub fn matched_n(words: &[WordBox], needles: &[String]) -> (Vec<usize>, usize) {
         let mut k = 0;
         while k + nc.len() <= chars.len() && found < 200 {
             if chars[k..k + nc.len()] == nc[..] {
-                for &w in &who[k..k + nc.len()] {
-                    hit[w] = true;
+                for j in k..k + nc.len() {
+                    let (w, p) = (who[j], at[j]);
+                    span[w] = Some(match span[w] {
+                        Some((a, b)) => (a.min(p), b.max(p + 1)),
+                        None => (p, p + 1),
+                    });
                 }
                 found += 1;
                 total += 1;
@@ -383,7 +423,12 @@ pub fn matched_n(words: &[WordBox], needles: &[String]) -> (Vec<usize>, usize) {
             }
         }
     }
-    (hit.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect(), total)
+    let hits = span
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|(a, b)| Hit { word: i, from: a as f32 / lens[i] as f32, to: b as f32 / lens[i] as f32 }))
+        .collect();
+    (hits, total)
 }
 
 /// 결과 앞뒤 문장에서 강조된 낱말들 (형광펜으로 칠할 검색어)
@@ -476,6 +521,16 @@ mod tests {
         assert!(matched(&w, &["없는말".into()]).is_empty());
         assert!(matched(&[], &["a".into()]).is_empty());
         assert_eq!(matched_n(&w, &["SEED LAB".into(), "계획".into()]).1, 3);
+        // 낱말 안 맞은 글자만큼만: '계획서'의 '계획' → 앞 2/3, '업계'는 '사업' 뒤 절반 + '계획서' 앞 1/3
+        let (h, _) = matched_n(&w, &["계획".into()]);
+        assert_eq!(h, vec![Hit { word: 1, from: 0.0, to: 2.0 / 3.0 }]);
+        let (h, _) = matched_n(&w, &["업계".into()]);
+        assert_eq!(h, vec![Hit { word: 0, from: 0.5, to: 1.0 }, Hit { word: 1, from: 0.0, to: 1.0 / 3.0 }]);
+        // 붙임표는 건너뛰어도 원래 글자 자리로 칠함: '987654-01-234567'의 '987654' → 앞 6/16
+        let (h, _) = matched_n(&[wb("987654-01-234567")], &["987654".into()]);
+        assert_eq!(h, vec![Hit { word: 0, from: 0.0, to: 6.0 / 16.0 }]);
+        let (h, _) = matched_n(&[wb("987654-01-234567")], &["98765401".into()]);
+        assert_eq!(h, vec![Hit { word: 0, from: 0.0, to: 9.0 / 16.0 }]);
     }
 
     #[test]
@@ -533,5 +588,10 @@ mod tests {
         assert!(src.right() <= 1000.0 + 0.01 && src.bottom() <= 600.0 + 0.01);
         assert!((dst.width() - 100.0).abs() < 0.01 && (dst.height() - 60.0).abs() < 0.01);
         assert!(src.width() < 400.0, "당겨서 보여 줌");
+        // 한 줄짜리 납작한 캡처: 검색어가 잘리지 않음
+        let f = Rect::from_min_max(egui::pos2(60.0, 8.0), egui::pos2(380.0, 34.0));
+        let (src, dst) = zoom_window(420.0, 44.0, area, f);
+        assert!(src.left() <= 60.0 && src.right() >= 380.0, "{src:?}");
+        assert!(dst.width() <= 100.01 && dst.height() <= 60.01);
     }
 }

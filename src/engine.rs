@@ -1370,8 +1370,9 @@ impl Engine {
         if content::extract::is_content_ext(&ext) {
             return true;
         }
-        // 그림: 판독을 켰고, 아이콘 크기보다 크고 사진 원본보다 작은 것
-        st.ocr && ocr::is_image_ext(&ext) && (ocr::MIN_IMAGE_BYTES..=ocr::MAX_IMAGE_BYTES).contains(&size)
+        // 그림: 사진 원본보다 작은 것 — 깃털 캡처가 읽어 둔 글자는 판독을 꺼도, 작은 캡처라도 가져옴
+        // (스스로 판독은 판독을 켰을 때, 아이콘 크기보다 큰 것만 — 작업 프로세스가 가림)
+        ocr::is_image_ext(&ext) && (ocr::TINY_IMAGE_BYTES..=ocr::MAX_IMAGE_BYTES).contains(&size)
     }
 
     /// 판독 일감 우선순위: 보통 문서보다 늘 뒤, 그 안에서는 최근 것부터

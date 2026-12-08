@@ -31,6 +31,8 @@ dr.text((60, 440), '창업기획자 운영계획 검토', fill='black', font=f2)
 im.save(os.path.join(out, '판독시험.png'))
 # 작은 그림: 판독할 때 두 배로 키움 → 낱말 자리를 원본 좌표로 되돌리는지 확인
 im3 = Image.new('RGB', (700, 300), 'white'); ImageDraw.Draw(im3).text((40, 100), 'SEED LAB 2026', fill='black', font=f2)
+# 깃털파인더는 20KB 미만 그림을 스스로 판독하지 않음 → 글자와 떨어진 아래쪽에 무늬를 넣어 파일을 키움
+im3.paste(Image.frombytes('L', (700, 70), __import__('random').Random(7).randbytes(700 * 70)).convert('RGB'), (0, 230))
 im3.save(os.path.join(out, '작은 판독.png'))
 pdf2 = FPDF(); pdf2.add_page(); pdf2.image(os.path.join(out, '판독시험.png'), x=10, y=20, w=190); pdf2.output(os.path.join(out, '스캔본.pdf'))
 meta = PngInfo(); meta.add_itxt('FeatherX:OCR', '{"v":1,"lang":"ko","w":[[1,1,9,9,0,"운영"],[10,1,19,9,0,"계획"],[1,20,9,29,1,"SEED"]]}')

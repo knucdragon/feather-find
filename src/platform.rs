@@ -32,6 +32,68 @@ pub fn background_thread(on: bool) {
     let _ = on;
 }
 
+/// 쓰지 않는 메모리를 운영 체제에 돌려줌 (창을 오래 숨겨 둘 때)
+pub fn trim_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        HeapCompact(GetProcessHeap(), 0);
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// 이 프로그램이 지금 쓰는 실제 메모리 (작업 집합, 바이트)
+pub fn mem_usage() -> Option<u64> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 {
+            return Some(c.WorkingSetSize as u64);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+        Some(rss * 4096)
+    }
+}
+
+/// 전체 화면으로 발표·영상·게임 중 (방해 금지)
+pub fn fullscreen_busy() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+        let mut st = 0;
+        if SHQueryUserNotificationState(&mut st) == 0 {
+            return st == QUNS_BUSY || st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// 전원 없이 배터리로 쓰는 중
+pub fn on_battery() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut ps: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        if GetSystemPowerStatus(&mut ps) != 0 {
+            return ps.ACLineStatus == 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 pub fn background_process() {
     #[cfg(windows)]
     unsafe {

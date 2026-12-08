@@ -2,6 +2,7 @@
 
 pub mod fmt;
 pub mod icons;
+pub mod peek;
 pub mod theme;
 pub mod thumbs;
 
@@ -21,7 +22,12 @@ use std::sync::Arc;
 use theme::Pal;
 
 const CARD_H: f32 = 86.0;
-const ROW_H: f32 = 30.0;
+const ROW_H: f32 = 28.0;
+/// 목록에서 날짜·크기 칸 너비
+const DATE_W: f32 = 132.0;
+const SIZE_W: f32 = 84.0;
+/// 미리 보기 창을 띄울 만한 결과 칸 너비
+const PANE_MIN_AREA: f32 = 820.0;
 /// 그림 결과 미리보기 너비
 const THUMB_W: f32 = 116.0;
 const TITLE_H: f32 = 60.0;
@@ -103,6 +109,15 @@ pub struct App {
     place: Option<u16>,
     sort: SortBy,
     view: ViewMode,
+    /// 오른쪽 미리 보기 창 (Alt+P)
+    preview: bool,
+    preview_w: f32,
+    /// 이번 화면에 미리 보기 창이 떠 있음
+    pane_on: bool,
+    /// 목록에서 이름 칸 몫
+    name_col: f32,
+    /// 미리 보기 창 글 (뒤에서 읽음)
+    peek: peek::Peek,
     content_on: bool,
     /// 띄어 쓴 그대로 찾기
     phrase: bool,
@@ -131,6 +146,8 @@ pub struct App {
     want_scroll: Option<f32>,
     quit: bool,
     qcache: Option<(String, bool, Query)>,
+    /// 고른 항목 (결과가 이어서 들어와 차례가 바뀌어도 같은 항목을 계속 고르게)
+    sel_key: Option<(u64, u16, u32)>,
 }
 
 impl App {
@@ -152,6 +169,10 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             thumbs::Thumbs::new(Arc::new(move || ctx.request_repaint()), Some(eng.dir.join("content.db")))
         };
+        let peek = {
+            let ctx = cc.egui_ctx.clone();
+            peek::Peek::new(Arc::new(move || ctx.request_repaint()), eng.dir.join("content.db"))
+        };
         #[cfg(windows)]
         crate::win::attach(cc, &st);
         App {
@@ -166,6 +187,11 @@ impl App {
             place: None,
             sort: st.sort,
             view: st.view,
+            preview: st.preview,
+            preview_w: st.preview_w,
+            pane_on: false,
+            name_col: st.name_col,
+            peek,
             content_on: st.content_search,
             phrase: st.phrase,
             show_system: st.show_system,
@@ -191,6 +217,7 @@ impl App {
             want_scroll: None,
             quit: false,
             qcache: None,
+            sel_key: None,
         }
     }
 
@@ -247,6 +274,8 @@ impl App {
             self.last_live = now_t;
             self.eng.submit(SearchReq { seq: self.seq, text: key.0.clone(), phrase: key.4, filter: key.1.clone(), sort: key.2, content: key.3 });
             self.sent = Some((key.0, key.1, key.2, key.3, key.4, changes));
+            // 색인이 바뀌었을 수 있음 — 미리 보기 글은 다시 읽음
+            self.peek.forget();
             if text_changed {
                 self.sel = 0;
                 self.want_scroll = Some(0.0);
@@ -337,6 +366,10 @@ impl App {
 
     fn open_sel(&mut self, how: u8) {
         for r in self.selected_rows() {
+            if how <= 1 {
+                // 자주 여는 파일은 다음 검색에서 위로
+                self.eng.usage.note_open(&r.path, now_secs() as u32);
+            }
             match how {
                 0 => {
                     if !crate::platform::open_path(&r.path) {
@@ -359,6 +392,35 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// 같은 검색의 결과가 더 들어와 차례가 바뀌면, 고르던 항목을 따라감 (맨 위를 보던 중이면 그대로)
+    fn keep_selection(&mut self, old: Option<Arc<SearchRes>>) {
+        let changed = match (&old, &self.res) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            _ => true,
+        };
+        if changed {
+            if let (Some((seq, slot, idx)), Some(r)) = (self.sel_key, self.res.clone()) {
+                if r.seq == seq && (self.sel > 0 || self.list_focus) {
+                    let n = self.view_len().min(50_000);
+                    if let Some(i) = (0..n).find(|&i| self.hit_at(i).map(|h| h.slot == slot && h.idx == idx).unwrap_or(false)) {
+                        if i != self.sel {
+                            self.sel = i;
+                            self.scroll_to_sel = true;
+                        }
+                    }
+                }
+            }
+        }
+        let seq = self.res.as_ref().map(|r| r.seq).unwrap_or(0);
+        self.sel_key = self.hit_at(self.sel).map(|h| (seq, h.slot, h.idx));
+    }
+
+    fn toggle_preview(&mut self) {
+        self.preview = !self.preview;
+        let on = self.preview;
+        self.eng.update_settings(|s| s.preview = on);
     }
 
     fn set_phrase(&mut self, on: bool) {
@@ -555,8 +617,29 @@ impl App {
         }
         // 오른쪽 거르기
         let mut rx = full.right() - 16.0;
-        // 보기 (카드·목록) — 직접 그린 작은 그림
-        for (mode, tip) in [(ViewMode::List, "촘촘한 목록으로 보기"), (ViewMode::Cards, "미리 보기와 함께 보기")] {
+        // 미리 보기 창 (Alt+P)
+        {
+            let br = Rect::from_center_size(egui::pos2(rx - 16.0, cy), Vec2::splat(32.0));
+            let resp = ui.interact(br, ui.scope_id().with("pane"), Sense::click());
+            let on = self.preview;
+            if on || resp.hovered() {
+                ui.painter().rect_filled(br, 8, if on { p.accent_soft } else { p.hover });
+            }
+            let c = if on { p.accent } else { p.text3 };
+            let m = br.center();
+            let fr = Rect::from_center_size(m, Vec2::new(16.0, 13.0));
+            ui.painter().rect_stroke(fr, 2, Stroke::new(1.5, c), StrokeKind::Inside);
+            ui.painter().rect_filled(Rect::from_min_max(egui::pos2(m.x + 1.5, fr.top() + 1.5), fr.max - Vec2::splat(1.5)), 1, c);
+            if resp.clicked() {
+                self.toggle_preview();
+            }
+            resp.on_hover_text("오른쪽에 미리 보기 창 (Alt+P) — 찾은 곳 여러 군데·그림·바로 열기");
+            rx -= 36.0;
+            ui.painter().line_segment([egui::pos2(rx - 2.0, cy - 9.0), egui::pos2(rx - 2.0, cy + 9.0)], Stroke::new(1.0, p.line));
+            rx -= 6.0;
+        }
+        // 보기 (목록·카드) — 직접 그린 작은 그림
+        for (mode, tip) in [(ViewMode::Cards, "앞뒤 문장과 함께 크게 보기"), (ViewMode::List, "탐색기처럼 한 줄 목록 — 이름 옆에 위치")] {
             let br = Rect::from_center_size(egui::pos2(rx - 16.0, cy), Vec2::splat(32.0));
             let resp = ui.interact(br, ui.scope_id().with(("view", mode == ViewMode::List)), Sense::click());
             let on = self.view == mode;
@@ -716,8 +799,14 @@ impl App {
         }
         let docs = self.eng.cstats.docs.load(Ordering::Relaxed);
         let pend = self.eng.content_pending();
+        let auto = self.eng.auto_pause.load(Ordering::Relaxed);
         if self.eng.settings.read().content_index {
-            if pend > 0 && !self.eng.content_paused.load(Ordering::Relaxed) {
+            let ocr_left = self.eng.cstats.ocr_pending.load(Ordering::Relaxed) as usize;
+            if pend > 0 && auto == 1 && !self.eng.content_paused.load(Ordering::Relaxed) {
+                put(ui, format!("문서 내용 {}개 · 전체 화면이라 쉬는 중 ({}개 남음)", fmt::num(docs), fmt::num(pend as u64)), p.text3);
+            } else if pend > 0 && auto == 2 && pend <= ocr_left && !self.eng.content_paused.load(Ordering::Relaxed) {
+                put(ui, format!("문서 내용 {}개 · 그림 글자 판독은 배터리라 쉬는 중 ({}개 남음)", fmt::num(docs), fmt::num(pend as u64)), p.text3);
+            } else if pend > 0 && !self.eng.content_paused.load(Ordering::Relaxed) {
                 put(ui, format!("문서 내용 {}개 · 읽는 중 {}개 남음", fmt::num(docs), fmt::num(pend as u64)), p.text3);
             } else if pend > 0 {
                 put(ui, format!("문서 내용 {}개 · 멈춤 ({}개 남음)", fmt::num(docs), fmt::num(pend as u64)), p.warn);
@@ -781,10 +870,33 @@ impl App {
             let g = ui.painter().layout_no_wrap("최근에 고친 문서".into(), theme::title(15.0), p.text);
             ui.painter().galley(egui::pos2(full.left() + 24.0, top + 14.0), g, p.text);
             top += 44.0;
-        } else if res.content_on && !res.content_done {
-            ui.painter().text(egui::pos2(full.right() - 20.0, top + 12.0), Align2::RIGHT_CENTER, "문서 내용 찾는 중…", theme::body(12.0), p.accent);
         }
         let area = Rect::from_min_max(egui::pos2(full.left(), top), full.max);
+        // 오른쪽 미리 보기 창 (넓을 때만)
+        self.pane_on = self.preview && full.width() >= PANE_MIN_AREA;
+        let area = if self.pane_on {
+            let pw = self.preview_w.clamp(300.0, (full.width() * 0.5).max(300.0));
+            let pane = Rect::from_min_max(egui::pos2(full.right() - pw, full.top()), full.max);
+            let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+            self.preview_pane(&mut pui, pane, !searching);
+            // 경계를 끌어 너비 바꾸기
+            let hr = Rect::from_center_size(egui::pos2(pane.left(), pane.center().y), Vec2::new(8.0, pane.height()));
+            let hresp = ui.interact(hr, ui.scope_id().with("pane-split"), Sense::drag());
+            if hresp.hovered() || hresp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().line_segment([egui::pos2(pane.left(), pane.top()), egui::pos2(pane.left(), pane.bottom())], Stroke::new(2.0, p.accent));
+            }
+            if hresp.dragged() {
+                self.preview_w = (pw - hresp.drag_delta().x).clamp(300.0, (full.width() * 0.6).max(300.0));
+            }
+            if hresp.drag_stopped() {
+                let w = self.preview_w;
+                self.eng.update_settings(|s| s.preview_w = w);
+            }
+            Rect::from_min_max(area.min, egui::pos2(pane.left(), area.bottom()))
+        } else {
+            area
+        };
         let row_h = if self.view == ViewMode::Cards { CARD_H } else { ROW_H };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let mut header_h = 0.0;
@@ -798,6 +910,7 @@ impl App {
         if let Some(o) = self.want_scroll.take() {
             sa = sa.vertical_scroll_offset(o);
         }
+        let pending = if self.eng.settings.read().content_index { self.eng.content_pending() } else { 0 };
         // 줄 위아래 여백 맞추기용
         let out = sa.show_rows(&mut lui, row_h, n + 1, |ui, range| {
             for i in range {
@@ -806,6 +919,9 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
                     if res.content_truncated && self.tab != Tab::Name {
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, "문서 내용 결과가 많아 최근 문서부터 일부만 보여 줌 — 낱말을 더 넣어 좁혀 보세요", theme::body(12.0), p.text3);
+                    } else if searching && self.content_on && self.tab != Tab::Name && pending > 0 {
+                        let s = format!("아직 읽지 못한 문서 {}개 — 다 읽으면 결과가 더 늘 수 있음", fmt::num(pending as u64));
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, s, theme::body(12.0), p.text3);
                     }
                     continue;
                 }
@@ -868,7 +984,7 @@ impl App {
         ui.painter().text(
             egui::pos2(c.x, y + 18.0),
             Align2::CENTER_CENTER,
-            "어디서든 Ctrl+Alt+F 로 불러오기 · Enter 열기 · Ctrl+Enter 폴더 열기",
+            "어디서든 Ctrl+Alt+F 로 불러오기 · Enter 열기 · Ctrl+Enter 폴더 열기 · Alt+P 미리 보기 창",
             theme::body(12.0),
             p.text3,
         );
@@ -925,7 +1041,17 @@ impl App {
         let icon = icons::for_file(&row.name, is_dir);
         self.icons.paint(ui, icon, Rect::from_min_size(inner.min + Vec2::new(16.0, 14.0), Vec2::splat(30.0)));
         let x0 = inner.left() + 62.0;
-        let c = self.content_of(h).cloned();
+        let mut c = self.content_of(h).cloned();
+        // 앞뒤 문장을 아직 안 만든 결과 (검색 때는 앞쪽 결과만 만듦) — 보일 때 읽어 옴
+        if let Some(cc) = c.as_mut() {
+            if cc.snippet.is_empty() {
+                let terms = self.content_terms();
+                if let Some((snip, marks)) = self.peek.get(&cc.path, &terms).and_then(|d| d.passages.into_iter().next()) {
+                    cc.snippet = snip;
+                    cc.marks = marks;
+                }
+            }
+        }
         // 그림 속 글자로 찾은 그림: 오른쪽에 작은 그림 + 형광펜
         let thumb = !recent
             && c.as_ref().map(|c| c.src == crate::content::src::OCR).unwrap_or(false)
@@ -991,8 +1117,9 @@ impl App {
         let p = self.pal;
         ui.painter().rect_filled(r, 0, p.bg_sub);
         ui.painter().line_segment([egui::pos2(r.left(), r.bottom() - 0.5), egui::pos2(r.right(), r.bottom() - 0.5)], Stroke::new(1.0, p.line));
-        let cols = list_cols(r.width());
-        let names = [("이름", Some(SortBy::Name)), ("위치", Some(SortBy::Path)), ("크기", Some(SortBy::Size)), ("수정한 날짜", Some(SortBy::Date)), ("일치", Some(SortBy::Relevance))];
+        let cols = list_cols(r.width(), self.name_col);
+        // 칸 머리를 누르면 그 차례로, 한 번 더 누르면 관련도(일치) 차례로
+        let names = [("이름", SortBy::Name), ("위치", SortBy::Path), ("수정한 날짜", SortBy::Date), ("크기", SortBy::Size)];
         let mut x = r.left();
         for (k, (label, sort)) in names.iter().enumerate() {
             let cr = Rect::from_min_size(egui::pos2(x, r.top()), Vec2::new(cols[k], r.height()));
@@ -1000,18 +1127,233 @@ impl App {
             if resp.hovered() {
                 ui.painter().rect_filled(cr, 0, p.hover);
             }
-            let on = Some(self.sort) == *sort;
-            let al = if k == 2 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-            let tx = if k == 2 { cr.right() - 12.0 } else { cr.left() + if k == 0 { 20.0 } else { 10.0 } };
-            ui.painter().text(egui::pos2(tx, cr.center().y), al, *label, if on { theme::bold(12.5) } else { theme::body(12.5) }, if on { p.accent } else { p.text2 });
-            if resp.clicked() {
-                if let Some(s) = sort {
-                    self.sort = *s;
-                    self.eng.update_settings(|st| st.sort = *s);
-                }
+            let on = self.sort == *sort;
+            let right = k == 3;
+            let al = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+            let tx = if right { cr.right() - 14.0 } else { cr.left() + if k == 0 { 44.0 } else { 10.0 } };
+            let lr = ui.painter().text(egui::pos2(tx, cr.center().y), al, *label, if on { theme::bold(12.5) } else { theme::body(12.5) }, if on { p.accent } else { p.text2 });
+            if on {
+                // 줄 세운 칸 표시 (작은 세모)
+                let c = egui::pos2(if right { lr.left() - 9.0 } else { lr.right() + 9.0 }, cr.center().y + 1.0);
+                let tri = vec![c + Vec2::new(-4.0, -2.5), c + Vec2::new(4.0, -2.5), c + Vec2::new(0.0, 2.5)];
+                ui.painter().add(egui::Shape::convex_polygon(tri, p.accent, Stroke::NONE));
             }
+            if k > 0 {
+                ui.painter().line_segment([egui::pos2(x, r.top() + 8.0), egui::pos2(x, r.bottom() - 8.0)], Stroke::new(1.0, p.line));
+            }
+            let s = if on { SortBy::Relevance } else { *sort };
+            if resp.clicked() {
+                self.sort = s;
+                self.eng.update_settings(|st| st.sort = s);
+            }
+            resp.on_hover_text(if on { "한 번 더 누르면 관련도 차례" } else { "이 차례로 줄 세우기" });
             x += cols[k];
         }
+        // 이름|위치 경계를 끌어 너비 바꾸기 (두 번 누르면 처음대로)
+        let bx = r.left() + cols[0];
+        let hr = Rect::from_center_size(egui::pos2(bx, r.center().y), Vec2::new(10.0, r.height()));
+        let resp = ui.interact(hr, ui.scope_id().with("name-split"), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+            ui.painter().line_segment([egui::pos2(bx, r.top() + 4.0), egui::pos2(bx, r.bottom() - 4.0)], Stroke::new(2.0, p.accent));
+        }
+        let flex = cols[0] + cols[1];
+        if resp.dragged() && flex > 0.0 {
+            self.name_col = ((cols[0] + resp.drag_delta().x) / flex).clamp(0.2, 0.8);
+        }
+        if resp.double_clicked() {
+            self.name_col = 0.45;
+        }
+        if resp.drag_stopped() || resp.double_clicked() {
+            let v = self.name_col;
+            self.eng.update_settings(|st| st.name_col = v);
+        }
+    }
+
+    /// 지금 결과의 내용 검색어
+    fn content_terms(&mut self) -> Vec<String> {
+        let _ = self.name_marks("");
+        self.qcache.as_ref().map(|(_, _, q)| q.content_terms.clone()).unwrap_or_default()
+    }
+
+    /// 오른쪽 미리 보기 창 — 고른 파일의 찾은 곳 여러 군데·그림·바로 하기
+    fn preview_pane(&mut self, ui: &mut Ui, r: Rect, recent: bool) {
+        let p = self.pal;
+        ui.painter().rect_filled(r, 0, p.bg_sub);
+        ui.painter().line_segment([egui::pos2(r.left() + 0.5, r.top()), egui::pos2(r.left() + 0.5, r.bottom())], Stroke::new(1.0, p.line));
+        let Some(h) = self.hit_at(self.sel) else {
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, "파일을 고르면 여기에 미리 보기", theme::body(13.0), p.text3);
+            return;
+        };
+        let Some(row) = self.row(&h) else { return };
+        let c = self.content_of(&h).cloned();
+        let pad = 20.0;
+        let x0 = r.left() + pad;
+        let w = r.width() - pad * 2.0;
+        let mut y = r.top() + 18.0;
+        // 그림 + 이름 (세 줄까지)
+        let is_dir = row.flags & fl::DIR != 0;
+        self.icons.paint(ui, icons::for_file(&row.name, is_dir), Rect::from_min_size(egui::pos2(x0, y), Vec2::splat(34.0)));
+        let marks = if recent { Vec::new() } else { self.name_marks(&row.name) };
+        let mut job = marked_job(&row.name, &marks, theme::bold(15.5), theme::bold(15.5), p.text, p.accent, None, w - 46.0);
+        job.wrap.max_rows = 3;
+        let g = ui.painter().layout_job(job);
+        let nh = g.size().y;
+        ui.painter().galley(egui::pos2(x0 + 46.0, y + ((34.0 - nh) / 2.0).max(0.0)), g, p.text);
+        y += nh.max(34.0) + 10.0;
+        // 표시: 어떻게 맞았는지·클라우드·연결 안 됨
+        let mut bx = x0;
+        let mut any = false;
+        if let Some(t) = if recent { None } else { self.match_label(&h) } {
+            let bg = if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) };
+            bx = badge(ui, egui::pos2(bx, y + 10.0), t, bg, p.ok);
+            any = true;
+        } else if !recent && h.m & M_NAME != 0 {
+            bx = badge(ui, egui::pos2(bx, y + 10.0), "제목", p.bg_bar, p.text2);
+            any = true;
+        }
+        if let Some(cl) = &row.cloud {
+            bx = badge(ui, egui::pos2(bx, y + 10.0), &format!("☁ {cl}"), p.bg_bar, p.text2);
+            any = true;
+        }
+        if row.offline {
+            badge(ui, egui::pos2(bx, y + 10.0), "연결 안 됨", p.danger_soft, p.danger);
+            any = true;
+        }
+        if any {
+            y += 30.0;
+        }
+        // 바로 하기 단추
+        let mut bx = x0;
+        let acts: [(&str, u8, bool); 3] = [("열기", 0, true), ("폴더 열기", 1, false), ("경로 복사", 3, false)];
+        for (label, how, main) in acts {
+            let g = ui.painter().layout_no_wrap(label.to_string(), theme::bold(13.0), if main { p.on_accent } else { p.text });
+            let br = Rect::from_min_size(egui::pos2(bx, y), Vec2::new(g.size().x + 26.0, 32.0));
+            let resp = ui.interact(br, ui.scope_id().with(("pane-act", how)), Sense::click());
+            let fill = match (main, resp.hovered()) {
+                (true, true) => p.accent_hover,
+                (true, false) => p.accent,
+                (false, true) => p.hover_strong,
+                (false, false) => p.bg,
+            };
+            ui.painter().rect_filled(br, 8, fill);
+            if !main {
+                ui.painter().rect_stroke(br, 8, Stroke::new(1.0, p.line), StrokeKind::Inside);
+            }
+            ui.painter().galley(br.center() - g.size() / 2.0, g, if main { p.on_accent } else { p.text });
+            let tip = match how {
+                0 => "Enter",
+                1 => "Ctrl+Enter",
+                _ => "Ctrl+Shift+C",
+            };
+            if resp.on_hover_text(tip).clicked() {
+                self.open_sel(how);
+            }
+            bx = br.right() + 8.0;
+        }
+        y += 44.0;
+        // 위치·날짜·크기
+        let mut dj = LayoutJob::simple(row.dir.clone(), theme::body(12.5), p.text2, w);
+        dj.wrap.max_rows = 3;
+        dj.wrap.break_anywhere = true;
+        let dg = ui.painter().layout_job(dj);
+        let dh = dg.size().y;
+        ui.painter().galley(egui::pos2(x0, y), dg, p.text2);
+        y += dh + 4.0;
+        let mut meta = fmt::stamp(row.mtime);
+        if !is_dir {
+            meta.push_str(&format!("  ·  {}", fmt::size(row.size)));
+        }
+        ui.painter().text(egui::pos2(x0, y), Align2::LEFT_TOP, meta, theme::body(12.5), p.text3);
+        y += 26.0;
+        ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x0 + w, y)], Stroke::new(1.0, p.line));
+        y += 14.0;
+        if is_dir {
+            return;
+        }
+        // 찾은 곳 여러 군데 (뒤에서 읽음) — 이름으로만 찾았으면 본문 첫머리
+        let terms = if recent { Vec::new() } else { self.content_terms() };
+        let data = self.peek.get(&row.path, &terms);
+        // 그림이면 작은 그림 (판독 글자에 형광펜)
+        if thumbs::can_preview(&row.name) {
+            let th = (w * 0.75).min((r.bottom() - y) * 0.55).max(80.0);
+            let tr = Rect::from_min_size(egui::pos2(x0, y), Vec2::new(w, th));
+            let mut needles = c.as_ref().map(|c| thumbs::needles_from(&c.snippet, &c.marks)).unwrap_or_default();
+            if needles.is_empty() {
+                if let Some(d) = &data {
+                    for (snip, marks) in &d.passages {
+                        needles.extend(thumbs::needles_from(snip, marks));
+                    }
+                    needles.sort();
+                    needles.dedup();
+                }
+            }
+            self.thumbs.paint(ui, &row.path, tr, &needles, &p);
+            y += th + 14.0;
+        }
+        if r.bottom() - y < 40.0 {
+            return;
+        }
+        let mut items: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+        let mut title = String::new();
+        let mut head = false;
+        match &data {
+            Some(d) if !d.passages.is_empty() => {
+                let what = if d.src == crate::content::src::OCR { "그림 속 글자에서" } else { "문서에서" };
+                title = format!("{what} 찾은 곳 {}곳", fmt::num(d.count as u64));
+                items = d.passages.clone();
+            }
+            Some(d) if d.indexed && !d.head.is_empty() => {
+                title = if d.src == crate::content::src::OCR { "그림 속 글자".into() } else { "내용 첫머리".into() };
+                items = vec![(d.head.clone(), Vec::new())];
+                head = true;
+            }
+            Some(_) => {}
+            None => {
+                // 읽는 동안은 검색에서 얻은 한 곳을 먼저
+                if let Some(c) = &c {
+                    if !c.snippet.is_empty() {
+                        title = format!("찾은 곳 {}곳", fmt::num(c.count as u64));
+                        items = vec![(c.snippet.clone(), c.marks.clone())];
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        ui.painter().text(egui::pos2(x0, y), Align2::LEFT_TOP, title, theme::bold(13.0), p.text);
+        y += 26.0;
+        let area = Rect::from_min_max(egui::pos2(r.left() + pad - 4.0, y), egui::pos2(r.right() - 6.0, r.bottom() - 8.0));
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        egui::ScrollArea::vertical().id_salt(("pane-text", row.path.clone())).auto_shrink([false, false]).show(&mut cui, |ui| {
+            let tw = w - 24.0;
+            for (text, marks) in &items {
+                let mut job = marked_job(text, marks, theme::body(13.0), theme::bold(13.0), if head { p.text2 } else { p.text2 }, p.text, Some(p.mark_bg), tw);
+                job.wrap.max_rows = usize::MAX;
+                job.wrap.break_anywhere = false;
+                let g = ui.painter().layout_job(job);
+                let (br, _) = ui.allocate_exact_size(Vec2::new(w, g.size().y + 20.0), Sense::hover());
+                ui.painter().rect_filled(br, 10, p.bg);
+                ui.painter().galley(br.min + Vec2::new(12.0, 10.0), g, p.text2);
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    /// 어떻게 맞았는지 (제목·내용·그림 글자) — 이름만 맞은 것은 빈칸
+    fn match_label(&self, h: &Hit) -> Option<&'static str> {
+        let ocr = self.content_of(h).map(|c| c.src == crate::content::src::OCR).unwrap_or(false);
+        if h.m & M_CONTENT == 0 {
+            return None;
+        }
+        Some(if h.m & M_NAME != 0 {
+            if ocr { "제목·그림 글자" } else { "제목·내용" }
+        } else if ocr {
+            "그림 글자"
+        } else {
+            "내용"
+        })
     }
 
     fn list_row(&mut self, ui: &mut Ui, i: usize, h: &Hit) {
@@ -1025,48 +1367,55 @@ impl App {
         } else if resp.hovered() {
             ui.painter().rect_filled(rect.shrink2(Vec2::new(4.0, 1.0)), 6, p.hover);
         }
-        let cols = list_cols(rect.width());
+        let cols = list_cols(rect.width(), self.name_col);
         let cy = rect.center().y;
         let is_dir = row.flags & fl::DIR != 0;
         let mut x = rect.left();
         self.icons.paint(ui, icons::for_file(&row.name, is_dir), Rect::from_center_size(egui::pos2(x + 28.0, cy), Vec2::splat(18.0)));
+        // 이름 + (내용으로 맞았으면) 작은 표시
+        let tag = self.match_label(h);
+        let tag_g = tag.map(|t| ui.painter().layout_no_wrap(t.to_string(), theme::bold(10.5), p.ok));
+        let tag_w = tag_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0) + if row.offline { 70.0 } else { 0.0 };
         let marks = self.name_marks(&row.name);
-        let nj = marked_job(&row.name, &marks, theme::body(13.5), theme::bold(13.5), p.text, p.accent, None, cols[0] - 50.0);
+        let nj = marked_job(&row.name, &marks, theme::body(13.5), theme::bold(13.5), p.text, p.accent, None, (cols[0] - 52.0 - tag_w).max(60.0));
         let g = ui.painter().layout_job(nj);
+        let nw = g.size().x;
         ui.painter().galley(egui::pos2(x + 44.0, cy - g.size().y / 2.0), g, p.text);
+        let mut bx = x + 44.0 + nw + 8.0;
+        if let Some(tg) = tag_g {
+            let br = Rect::from_min_size(egui::pos2(bx, cy - 9.0), Vec2::new(tg.size().x + 12.0, 18.0));
+            let bg = if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) };
+            ui.painter().rect_filled(br, 9, bg);
+            ui.painter().galley(egui::pos2(br.left() + 6.0, cy - tg.size().y / 2.0), tg, p.ok);
+            bx = br.right() + 6.0;
+        }
+        if row.offline {
+            badge(ui, egui::pos2(bx, cy), "연결 안 됨", p.danger_soft, p.danger);
+        }
         x += cols[0];
         let dj = single_line(&row.dir, theme::body(12.5), p.text3, cols[1] - 16.0, true);
         let g = ui.painter().layout_job(dj);
         ui.painter().galley(egui::pos2(x + 10.0, cy - g.size().y / 2.0), g, p.text3);
         x += cols[1];
-        if !is_dir {
-            ui.painter().text(egui::pos2(x + cols[2] - 12.0, cy), Align2::RIGHT_CENTER, fmt::size(row.size), theme::body(12.5), p.text2);
-        }
-        x += cols[2];
         ui.painter().text(egui::pos2(x + 10.0, cy), Align2::LEFT_CENTER, fmt::stamp(row.mtime), theme::body(12.5), p.text2);
-        x += cols[3];
-        let ocr = self.content_of(h).map(|c| c.src == crate::content::src::OCR).unwrap_or(false);
-        let m = if h.m & M_NAME != 0 && h.m & M_CONTENT != 0 {
-            if ocr { "제목·그림" } else { "제목·내용" }
-        } else if h.m & M_CONTENT != 0 {
-            if ocr { "그림 글자" } else { "내용" }
-        } else if h.m & M_NAME != 0 {
-            "제목"
-        } else {
-            ""
-        };
-        ui.painter().text(egui::pos2(x + 10.0, cy), Align2::LEFT_CENTER, m, theme::body(12.0), if h.m & M_CONTENT != 0 { p.ok } else { p.text3 });
-        let resp = if let Some(c) = self.content_of(h).cloned() {
-            if ocr && thumbs::can_preview(&row.name) {
-                // 그림 속 글자로 찾은 그림: 큰 미리보기 + 형광펜
-                let needles = thumbs::needles_from(&c.snippet, &c.marks);
-                let ctx = ui.ctx().clone();
-                self.thumbs.hover(&ctx, resp, &c.path, &needles, &p, Some(c.snippet.clone()))
-            } else {
-                resp.on_hover_text(c.snippet.clone())
+        x += cols[2];
+        if !is_dir {
+            ui.painter().text(egui::pos2(x + cols[3] - 14.0, cy), Align2::RIGHT_CENTER, fmt::size(row.size), theme::body(12.5), p.text2);
+        }
+        // 미리 보기 창이 없을 때만 마우스를 올리면 앞뒤 문장·그림
+        let resp = match self.content_of(h).cloned() {
+            Some(c) if !self.pane_on => {
+                if c.src == crate::content::src::OCR && thumbs::can_preview(&row.name) {
+                    let needles = thumbs::needles_from(&c.snippet, &c.marks);
+                    let ctx = ui.ctx().clone();
+                    self.thumbs.hover(&ctx, resp, &c.path, &needles, &p, Some(c.snippet.clone()))
+                } else if !c.snippet.is_empty() {
+                    resp.on_hover_text(c.snippet.clone())
+                } else {
+                    resp
+                }
             }
-        } else {
-            resp
+            _ => resp,
         };
         self.row_interact(ui, resp, i, &row);
     }
@@ -1089,9 +1438,11 @@ impl App {
             ui.set_min_width(220.0);
             let p = self.pal;
             if menu_item(ui, &p, "열기  (Enter)", false) {
+                self.eng.usage.note_open(&path, now_secs() as u32);
                 crate::platform::open_path(&path);
             }
             if menu_item(ui, &p, "들어 있는 폴더 열기  (Ctrl+Enter)", false) {
+                self.eng.usage.note_open(&path, now_secs() as u32);
                 crate::platform::reveal(&path);
             }
             if let Some(fe) = crate::platform::feather_explorer() {
@@ -1167,6 +1518,9 @@ impl App {
                 self.list_focus && i.consume_key(Modifiers::NONE, Key::Enter),
             )
         });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::P)) {
+            self.toggle_preview();
+        }
         if copy_path {
             self.open_sel(3);
         }
@@ -1224,6 +1578,11 @@ impl App {
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
+        // 숨겨 둔 동안 쓸 일 없는 화면용 메모리 비움 (다시 열면 필요한 것만 다시 읽음)
+        self.thumbs.clear();
+        self.peek.clear();
+        self.rows.clear();
+        self.eng.set_visible(false);
         #[cfg(windows)]
         {
             let _ = ctx;
@@ -1571,6 +1930,19 @@ impl App {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("결과 보기").font(theme::body(13.5)).color(p.text2));
+                for (v, l) in [(ViewMode::List, "한 줄 목록 (이름 옆에 위치)"), (ViewMode::Cards, "앞뒤 문장과 함께 크게")] {
+                    if chip_button(ui, &p, l, self.view == v).clicked() {
+                        self.view = v;
+                        self.eng.update_settings(|s| s.view = v);
+                    }
+                }
+            });
+            let mut pv = self.preview;
+            if toggle_row(ui, &p, "오른쪽에 미리 보기 창 — 찾은 곳 여러 군데를 형광펜으로 (Alt+P)", &mut pv) {
+                self.toggle_preview();
+            }
             ui.add_space(4.0);
             let mut sys = self.show_system;
             if toggle_row(ui, &p, "윈도·프로그램·AppData 같은 시스템 파일도 결과에 보이기", &mut sys) {
@@ -1600,6 +1972,16 @@ impl App {
             self.section_title(ui, "app", "깃털파인더", "", &mut icons);
             ui.label(egui::RichText::new(format!("버전 {} · 깃털x — 가볍고 빠르게, 광고 없이", env!("CARGO_PKG_VERSION"))).font(theme::body(13.0)).color(p.text2));
             ui.label(egui::RichText::new("글꼴: 프리텐다드·페이퍼로지(SIL OFL 1.1) · 아이콘: 토스페이스(토스팀)").font(theme::body(12.0)).color(p.text3));
+            if let Some(m) = crate::platform::mem_usage() {
+                let fold = self.eng.fold_bytes() as u64;
+                let s = format!(
+                    "지금 쓰는 메모리 {} (그중 빠른 검색 준비물 {}) · 창을 숨긴 지 5분이 지나면 준비물을 비우고 반납함",
+                    fmt::size(m),
+                    fmt::size(fold)
+                );
+                ui.label(egui::RichText::new(s).font(theme::body(12.0)).color(p.text3));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+            }
             ui.horizontal(|ui| {
                 if ui.button("모든 위치 다시 확인 (F5)").clicked() {
                     self.eng.rescan_all();
@@ -1669,7 +2051,11 @@ impl eframe::App for App {
                 crate::win::remove_tray();
                 std::process::exit(0);
             }
+            if crate::win::take_hide_req() {
+                self.hide_window(ctx);
+            }
             if crate::win::take_shown() {
+                self.eng.set_visible(true);
                 self.focus_search = true;
                 self.list_focus = false;
                 ctx.request_repaint();
@@ -1703,7 +2089,9 @@ impl eframe::App for App {
                 theme::apply(&ctx, &self.pal);
             }
         }
+        let old = self.res.clone();
         self.res = self.eng.result();
+        self.keep_selection(old);
         if self.page == Page::Search {
             self.maybe_search(now_t);
         }
@@ -1936,8 +2324,9 @@ fn marked_job(
     job
 }
 
-fn list_cols(w: f32) -> [f32; 5] {
-    let fixed = 90.0 + 140.0 + 80.0;
-    let flex = (w - fixed).max(300.0);
-    [flex * 0.45, flex * 0.55, 90.0, 140.0, 80.0]
+/// 목록 칸 너비: 이름 | 위치 | 수정한 날짜 | 크기 (이름·위치가 남는 너비를 나눔)
+fn list_cols(w: f32, name_frac: f32) -> [f32; 4] {
+    let flex = (w - DATE_W - SIZE_W).max(260.0);
+    let name = (flex * name_frac.clamp(0.2, 0.8)).max(140.0).min(flex - 80.0);
+    [name, flex - name, DATE_W, SIZE_W]
 }

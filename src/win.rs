@@ -13,6 +13,8 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TRAY: AtomicIsize = AtomicIsize::new(0);
 static QUIT: AtomicBool = AtomicBool::new(false);
 static SHOWN: AtomicBool = AtomicBool::new(false);
+/// 단축키로 숨기기 — 화면 쪽에서 캐시를 비우고 숨김
+static HIDE_REQ: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
@@ -125,6 +127,10 @@ pub fn take_quit() -> bool {
 
 pub fn take_shown() -> bool {
     SHOWN.swap(false, Ordering::SeqCst)
+}
+
+pub fn take_hide_req() -> bool {
+    HIDE_REQ.swap(false, Ordering::SeqCst)
 }
 
 pub fn set_hotkey(on: bool) {
@@ -243,7 +249,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_HOTKEY => {
             if main_visible_front() {
-                hide_main();
+                // 창이 보이는 동안 화면 쪽이 받아 캐시를 비우고 숨김
+                HIDE_REQ.store(true, Ordering::SeqCst);
+                match CTX.get() {
+                    Some(c) => c.request_repaint(),
+                    None => hide_main(),
+                }
             } else {
                 show_main();
             }

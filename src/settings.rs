@@ -16,11 +16,14 @@ pub enum Theme {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ViewMode {
     /// 웹 검색 결과처럼 (이름·위치·미리 보기 문장)
-    #[default]
     Cards,
-    /// 촘촘한 목록 (이름·위치·크기·날짜)
+    /// 탐색기처럼 한 줄에 하나 (이름 | 위치 | 수정한 날짜 | 크기) — 기본
+    #[default]
     List,
 }
+
+/// 화면 설정 판 — 올라가면 한 번만 새 기본값으로 바꿈
+pub const UI_REV: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -55,6 +58,15 @@ pub struct Settings {
     pub fast_index: bool,
     pub theme: Theme,
     pub view: ViewMode,
+    /// 오른쪽 미리 보기 창 (Alt+P)
+    pub preview: bool,
+    /// 미리 보기 창 너비
+    pub preview_w: f32,
+    /// 목록에서 이름 칸이 차지하는 몫 (이름+위치 중)
+    pub name_col: f32,
+    /// 화면 설정 판 (없던 파일은 0 → 불러올 때 새 기본값으로)
+    #[serde(default)]
+    pub ui_rev: u32,
     pub sort: SortBy,
     pub show_system: bool,
     /// Ctrl+Alt+F 로 불러오기
@@ -80,7 +92,11 @@ impl Default for Settings {
             ocr: true,
             fast_index: false,
             theme: Theme::System,
-            view: ViewMode::Cards,
+            view: ViewMode::List,
+            preview: true,
+            preview_w: 360.0,
+            name_col: 0.45,
+            ui_rev: UI_REV,
             sort: SortBy::Relevance,
             show_system: false,
             hotkey: true,
@@ -96,7 +112,20 @@ impl Default for Settings {
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
         let p = dir.join("settings.json");
-        std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut s: Settings = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        s.migrate();
+        s
+    }
+
+    /// 0.3.0: 결과를 탐색기처럼 한 줄 목록(이름 옆에 위치)으로, 오른쪽에 미리 보기 창
+    fn migrate(&mut self) {
+        if self.ui_rev < 1 {
+            self.view = ViewMode::List;
+            self.preview = true;
+        }
+        self.ui_rev = UI_REV;
+        self.name_col = self.name_col.clamp(0.2, 0.8);
+        self.preview_w = self.preview_w.clamp(300.0, 900.0);
     }
 
     pub fn save(&self, dir: &Path) {
@@ -130,5 +159,27 @@ impl Settings {
             provider: d.provider.clone(),
             auto: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_move_to_list() {
+        let old: Settings = serde_json::from_str(r#"{"view":"Cards","theme":"Dark"}"#).unwrap();
+        assert_eq!(old.ui_rev, 0);
+        let mut s = old;
+        s.migrate();
+        assert_eq!(s.view, ViewMode::List);
+        assert!(s.preview);
+        assert_eq!(s.theme, Theme::Dark);
+        // 새로 고른 보기는 그대로 둠
+        let mut s: Settings = serde_json::from_str(r#"{"view":"Cards","ui_rev":1,"preview":false}"#).unwrap();
+        s.migrate();
+        assert_eq!(s.view, ViewMode::Cards);
+        assert!(!s.preview);
+        assert_eq!(Settings::default().view, ViewMode::List);
     }
 }

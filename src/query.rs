@@ -43,6 +43,33 @@ pub struct Term {
 }
 
 /// 소문자로 바꾸며 구분 글자를 뺌. `map[i]` = 원래 이름에서의 바이트 자리
+/// 소문자로 바꾸고 구분 글자를 뺀 꼴을 `out` 뒤에 덧붙임 (strip_into 와 같은 규칙, 자리표 없이)
+pub fn strip_lower_into(name: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0usize;
+    while i < name.len() {
+        let b = name[i];
+        if b < 0x80 {
+            if !(b == b' ' || b == b'_' || b == b'-' || b == b'.' || b == b'\t') {
+                out.push(b.to_ascii_lowercase());
+            }
+            i += 1;
+            continue;
+        }
+        let n = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            _ => 4,
+        };
+        let e = (i + n).min(name.len());
+        let seq = &name[i..e];
+        let skip = matches!(seq, [0xC2, 0xB7] | [0xC2, 0xA0] | [0xE2, 0x80, 0xA7] | [0xE3, 0x83, 0xBB] | [0xE3, 0x80, 0x80]);
+        if !skip {
+            out.extend_from_slice(seq);
+        }
+        i = e;
+    }
+}
+
 pub fn strip_into(name: &[u8], out: &mut Vec<u8>, map: &mut Vec<u16>) {
     out.clear();
     map.clear();
@@ -265,6 +292,47 @@ impl Query {
 
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty() && self.exts.is_empty()
+    }
+
+    /// 접은 이름 띠(fold.rs)에서 후보를 고를 무늬 — (무늬, 초성 띠인지). 없으면 전부 훑음
+    ///
+    /// 맞는 이름은 반드시 이 무늬를 품음(띠는 넉넉히 고르고, 정식 확인은 따로 함).
+    /// 여러 낱말이면 가장 긴 것(가장 덜 흔한 것)으로.
+    pub fn prefilter(&self) -> Option<(Vec<u8>, bool)> {
+        let mut plain: Option<Vec<u8>> = None;
+        let mut cho: Option<Vec<u8>> = None;
+        let keep = |slot: &mut Option<Vec<u8>>, v: Vec<u8>| {
+            if !v.is_empty() && slot.as_ref().map(|x| v.len() > x.len()).unwrap_or(true) {
+                *slot = Some(v);
+            }
+        };
+        for t in self.terms.iter().filter(|t| !t.neg) {
+            match t.kind {
+                TermKind::Path => {}
+                TermKind::Phrase | TermKind::Sub | TermKind::Jamo => {
+                    let mut st = Vec::new();
+                    strip_lower_into(&t.bytes, &mut st);
+                    if t.jamo || t.kind == TermKind::Jamo {
+                        let mut c = Vec::new();
+                        crate::fold::cho_into(&st, &mut c);
+                        keep(&mut cho, c);
+                    } else {
+                        keep(&mut plain, st);
+                    }
+                }
+                TermKind::Glob => {
+                    // 와일드카드 사이 글자 덩어리 중 가장 긴 것
+                    let pat: String = t.chars.iter().collect();
+                    for lit in pat.split(['*', '?']) {
+                        let mut st = Vec::new();
+                        strip_lower_into(lit.as_bytes(), &mut st);
+                        keep(&mut plain, st);
+                    }
+                }
+            }
+        }
+        // 영문 한 글자처럼 너무 짧으면 띠를 훑어도 후보가 너무 많음 → 그래도 띠가 빠름(복사 없이 확인만)
+        plain.map(|p| (p, false)).or(cho.map(|c| (c, true)))
     }
 
     /// 이전 검색 결과 안에서만 다시 찾아도 되는지 (앞부분이 같고 더 좁아지기만 한 경우)

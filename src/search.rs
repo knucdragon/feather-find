@@ -120,7 +120,7 @@ fn check(seg: &Segment, i: u32, q: &Query, f: &Filter, now: u32, sc: &mut Scratc
     if fl_ & fl::DEAD != 0 || i == 0 {
         return None;
     }
-    if !f.show_system && (fl_ & fl::SYSAREA != 0 || (fl_ & fl::HIDDEN != 0 && fl_ & fl::SYSTEM != 0)) {
+    if !f.show_system && fl::sys_hidden(fl_) {
         return None;
     }
     if f.since > 0 && seg.mtime[i as usize] < f.since {
@@ -159,6 +159,42 @@ pub fn search_names(segs: &[(u16, &Segment)], q: &Query, f: &Filter, now: u32, w
     let mut out: Vec<Hit> = Vec::new();
     for &(slot, seg) in segs {
         if !f.slots.is_empty() && !f.slots.contains(&slot) {
+            continue;
+        }
+        // 접은 이름 띠가 있으면 SIMD 로 띠만 훑어 후보만 확인 (이어 치기보다도 빠름)
+        let pre = q.prefilter();
+        let fold = match pre {
+            // 전체 띠는 '시스템 파일 보이기'를 처음 켜고 찾을 때 만듦 (보통 띠가 있을 때만 — 쉬는 중이면 띠 없이)
+            Some(_) if f.show_system => seg.fold.get(true).or_else(|| {
+                seg.fold.get(false)?;
+                let fd = std::sync::Arc::new(crate::fold::Fold::build(seg, true));
+                seg.fold.set(true, fd.clone());
+                Some(fd)
+            }),
+            Some(_) => seg.fold.get(false),
+            None => None,
+        };
+        if let (Some((pat, cho)), Some(fold)) = (pre, fold) {
+            let n = seg.len();
+            let cands = fold.find(&pat, cho);
+            let tail: Vec<u32> = (fold.n as usize..n).map(|i| i as u32).collect();
+            let part: Vec<Hit> = cands
+                .par_chunks(4096)
+                .chain(tail.par_chunks(4096))
+                .flat_map_iter(|ch| {
+                    let mut sc = Scratch::new();
+                    let mut local = Vec::new();
+                    for &i in ch {
+                        if (i as usize) < n {
+                            if let Some(s) = check(seg, i, q, f, now, &mut sc) {
+                                local.push(Hit { slot, idx: i, score: s, m: M_NAME, extra: 0 });
+                            }
+                        }
+                    }
+                    local
+                })
+                .collect();
+            out.extend(part);
             continue;
         }
         let part: Vec<Hit> = if let Some(prev) = within {
@@ -242,18 +278,42 @@ fn name_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 }
 
 /// 줄 세우기
-pub fn sort_hits<'a>(hits: &mut Vec<Hit>, by: SortBy, seg_of: &(dyn Fn(u16) -> Option<&'a Segment> + Sync)) {
-    let mt = |h: &Hit| seg_of(h.slot).map(|s| s.mtime.get(h.idx as usize).copied().unwrap_or(0)).unwrap_or(0);
-    let sz = |h: &Hit| seg_of(h.slot).map(|s| s.size.get(h.idx as usize).copied().unwrap_or(0)).unwrap_or(0);
+/// 줄 세우기 비교 (같으면 항목 번호로 — 늘 같은 차례가 되게)
+fn hit_cmp<'a>(by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync)) -> impl Fn(&Hit, &Hit) -> std::cmp::Ordering + Sync + 'a {
+    let mt = move |h: &Hit| seg_of(h.slot).map(|s| s.mtime.get(h.idx as usize).copied().unwrap_or(0)).unwrap_or(0);
+    let sz = move |h: &Hit| seg_of(h.slot).map(|s| s.size.get(h.idx as usize).copied().unwrap_or(0)).unwrap_or(0);
+    move |a: &Hit, b: &Hit| {
+        let o = match by {
+            SortBy::Relevance | SortBy::Path => b.score.cmp(&a.score).then_with(|| mt(b).cmp(&mt(a))),
+            SortBy::Date => mt(b).cmp(&mt(a)),
+            SortBy::Size => sz(b).cmp(&sz(a)).then_with(|| b.score.cmp(&a.score)),
+            SortBy::Name => {
+                let na = seg_of(a.slot).map(|s| s.name(a.idx)).unwrap_or(b"");
+                let nb = seg_of(b.slot).map(|s| s.name(b.idx)).unwrap_or(b"");
+                name_cmp(na, nb)
+            }
+        };
+        o.then_with(|| a.slot.cmp(&b.slot)).then_with(|| a.idx.cmp(&b.idx))
+    }
+}
+
+/// 위쪽 `k` 개만 줄 세움 (나머지는 차례 없이 뒤에) — 결과가 많을 때 첫 화면을 먼저 보여 주려고
+pub fn sort_top<'a>(hits: &mut [Hit], by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync), k: usize) {
+    let cmp = hit_cmp(by, seg_of);
+    if hits.len() > k {
+        hits.select_nth_unstable_by(k, &cmp);
+        hits[..k].sort_unstable_by(&cmp);
+    } else {
+        hits.sort_unstable_by(&cmp);
+    }
+}
+
+pub fn sort_hits<'a>(hits: &mut Vec<Hit>, by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync)) {
     match by {
-        SortBy::Relevance => hits.par_sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| mt(b).cmp(&mt(a)))),
-        SortBy::Date => hits.par_sort_unstable_by(|a, b| mt(b).cmp(&mt(a))),
-        SortBy::Size => hits.par_sort_unstable_by(|a, b| sz(b).cmp(&sz(a)).then_with(|| b.score.cmp(&a.score))),
-        SortBy::Name => hits.par_sort_unstable_by(|a, b| {
-            let na = seg_of(a.slot).map(|s| s.name(a.idx)).unwrap_or(b"");
-            let nb = seg_of(b.slot).map(|s| s.name(b.idx)).unwrap_or(b"");
-            name_cmp(na, nb)
-        }),
+        SortBy::Relevance | SortBy::Date | SortBy::Size | SortBy::Name => {
+            let cmp = hit_cmp(by, seg_of);
+            hits.par_sort_unstable_by(&cmp)
+        }
         SortBy::Path => {
             // 경로는 계산이 비싸므로 30만 개까지만
             if hits.len() > 300_000 {
@@ -349,15 +409,60 @@ mod tests {
                 dirs.push(i);
             }
         }
+        // 실제 PC 처럼 60% 는 시스템 영역 (윈도·프로그램·AppData)
+        for i in 1..s.len() {
+            if i % 5 < 3 {
+                s.flags[i] |= fl::SYSAREA;
+            }
+        }
+        let qs_list = ["seed lab", "ㅅㅇㄱㅎ", "*.pdf", "2026 보고서 -최종", "e", "기술이전 ext:hwp", "보고서", "invoice 99"];
+        let mut before = Vec::new();
+        {
+            let segs = [(0u16, &s)];
+            for qs in qs_list {
+                let q = Query::parse(qs, true);
+                let t = std::time::Instant::now();
+                let mut h = search_names(&segs, &q, &Filter::default(), 2_000_000, None);
+                let t1 = t.elapsed();
+                sort_hits(&mut h, SortBy::Relevance, &|_| Some(&s));
+                println!("[띠 없이] {qs:>20}: {:>7}개, 찾기 {:?}, 정렬 포함 {:?}", h.len(), t1, t.elapsed());
+                let mut ids: Vec<u32> = h.iter().map(|x| x.idx).collect();
+                ids.sort_unstable();
+                before.push(ids);
+            }
+        }
+        let t = std::time::Instant::now();
+        let f = crate::fold::Fold::build(&s, false);
+        println!("띠 만들기 {:?}, {} MB (보이는 항목만)", t.elapsed(), f.bytes() / 1_000_000);
+        s.fold.set(false, std::sync::Arc::new(f));
         let segs = [(0u16, &s)];
-        for qs in ["seed lab", "ㅅㅇㄱㅎ", "*.pdf", "2026 보고서 -최종", "e", "기술이전 ext:hwp"] {
+        for (k, qs) in qs_list.iter().enumerate() {
+            let q = Query::parse(qs, true);
+            for round in 0..2 {
+                let t = std::time::Instant::now();
+                let mut h = search_names(&segs, &q, &Filter::default(), 2_000_000, None);
+                let t1 = t.elapsed();
+                sort_hits(&mut h, SortBy::Relevance, &|_| Some(&s));
+                if round == 1 {
+                    println!("[띠 SIMD] {qs:>20}: {:>7}개, 찾기 {:?}, 정렬 포함 {:?}", h.len(), t1, t.elapsed());
+                }
+                let mut ids: Vec<u32> = h.iter().map(|x| x.idx).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, before[k], "{qs}: 띠로 찾은 결과가 같아야 함");
+            }
+        }
+        // 시스템 파일까지 (전체 띠를 그때 만듦) — 결과는 띠 없이 찾은 것과 같아야 함
+        let f_all = Filter { show_system: true, ..Default::default() };
+        for qs in ["seed lab", "ㅅㅇㄱㅎ"] {
             let q = Query::parse(qs, true);
             let t = std::time::Instant::now();
-            let mut h = search_names(&segs, &q, &Filter::default(), 2_000_000, None);
+            let h = search_names(&segs, &q, &f_all, 2_000_000, None);
             let t1 = t.elapsed();
-            sort_hits(&mut h, SortBy::Relevance, &|_| Some(&s));
-            println!("{qs:>20}: {:>7}개, 찾기 {:?}, 정렬 포함 {:?}", h.len(), t1, t.elapsed());
+            let t = std::time::Instant::now();
+            let h2 = search_names(&segs, &q, &f_all, 2_000_000, None);
+            println!("[시스템까지] {qs:>12}: {:>7}개, 처음(전체 띠 만들기 포함) {t1:?}, 다음 {:?}", h.len(), t.elapsed());
+            assert_eq!(h.len(), h2.len());
         }
-        println!("names {} MB", s.names.len() / 1_000_000);
+        println!("띠 전체 {} MB, names {} MB", s.fold.bytes() / 1_000_000, s.names.len() / 1_000_000);
     }
 }

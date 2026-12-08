@@ -32,6 +32,12 @@ pub mod fl {
     pub const USERDOC: u16 = 128;
     /// 부모에게서 물려받는 표시
     pub const INHERIT: u16 = SYSAREA | USERDOC;
+
+    /// 기본 화면에서 숨기는 항목 (시스템 영역, 숨김+시스템 특성)
+    #[inline]
+    pub fn sys_hidden(f: u16) -> bool {
+        f & SYSAREA != 0 || (f & HIDDEN != 0 && f & SYSTEM != 0)
+    }
 }
 
 /// 목록을 읽을 때 얻는 항목 하나
@@ -62,6 +68,8 @@ pub struct Segment {
     pub scanned_at: u64,
     /// 볼륨 일련번호 (다른 USB가 같은 문자로 꽂혔는지 가림)
     pub serial: u64,
+    /// 이름 검색용 접은 이름 띠 (저장하지 않음, 불러온 뒤 뒤에서 만듦)
+    pub fold: crate::fold::FoldCell,
 }
 
 fn root_name(root_path: &str) -> &str {
@@ -90,6 +98,7 @@ impl Segment {
             dead: 0,
             scanned_at: 0,
             serial: 0,
+            fold: Default::default(),
         };
         let rn = root_name(&rp).as_bytes().to_vec();
         s.push_raw(NONE, &rn, fl::DIR, 0, 0);
@@ -298,6 +307,8 @@ impl Segment {
         }
         self.unlink(i);
         if self.name(i) != new_name.as_bytes() {
+            // 이름이 바뀌면 띠가 맞지 않음 → 다시 만들게
+            self.fold.clear();
             let off = self.names.len() as u32;
             let len = new_name.len().min(u16::MAX as usize);
             self.names.extend_from_slice(&new_name.as_bytes()[..len]);
@@ -309,24 +320,35 @@ impl Segment {
         self.first_child[new_parent as usize] = i;
         // 영역 표시 다시 계산 (아래까지)
         let mut stack = vec![i];
+        let mut area_changed = false;
         while let Some(x) = stack.pop() {
             let p = self.parent[x as usize];
             let is_dir = self.is_dir(x);
             let name = self.name(x).to_vec();
             let nf = self.area_flags(p, &name, is_dir);
             let f = &mut self.flags[x as usize];
+            let old = *f;
             *f = (*f & !fl::INHERIT) | nf;
+            area_changed |= fl::sys_hidden(old) != fl::sys_hidden(*f);
             let mut c = self.first_child[x as usize];
             while c != NONE {
                 stack.push(c);
                 c = self.next_sib[c as usize];
             }
         }
+        // 보이는 항목 띠에 들거나 빠져야 함 → 다시 만들게
+        if area_changed {
+            self.fold.clear();
+        }
     }
 
     pub fn set_meta(&mut self, i: u32, e: &RawEntry) {
-        let keep = self.flags[i as usize] & (fl::INHERIT | fl::DEAD);
+        let old = self.flags[i as usize];
+        let keep = old & (fl::INHERIT | fl::DEAD);
         self.flags[i as usize] = (e.flags & !fl::INHERIT & !fl::DEAD) | keep;
+        if fl::sys_hidden(old) != fl::sys_hidden(self.flags[i as usize]) {
+            self.fold.clear();
+        }
         self.size[i as usize] = e.size;
         self.mtime[i as usize] = e.mtime;
     }
@@ -419,6 +441,7 @@ impl Segment {
             dead: 0,
             scanned_at: self.scanned_at,
             serial: self.serial,
+            fold: Default::default(),
         };
         // 너비 우선으로 다시 붙임 — 같은 폴더의 항목이 이웃하게 되어 훑기도 빨라짐
         let mut queue: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
@@ -562,6 +585,7 @@ impl Segment {
             dead,
             scanned_at,
             serial,
+            fold: Default::default(),
         })
     }
 }

@@ -3,6 +3,8 @@
 
 mod content;
 mod engine;
+mod fold;
+mod usage;
 mod index;
 mod ntfs;
 mod pipe;
@@ -105,6 +107,9 @@ fn main() {
         }
     }
     let eng = engine::Engine::start();
+    if background {
+        eng.start_hidden();
+    }
     #[cfg(windows)]
     pipe::start(eng.clone());
     let st = eng.settings.read().clone();

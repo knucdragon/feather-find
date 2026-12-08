@@ -80,6 +80,9 @@ pub fn is_joiner(c: char) -> bool {
     c.is_whitespace() || matches!(c, '-' | '_' | '·' | '‧' | '・' | '\u{2010}' | '\u{2011}')
 }
 
+/// 앞뒤 문장을 검색할 때 바로 만드는 결과 수 (나머지는 보일 때)
+const SNIP_EAGER: usize = 200;
+
 /// 색인 방식이 바뀌면 올림 (예전 색인은 지우고 다시 읽음)
 const SCHEMA: i64 = 3;
 
@@ -165,6 +168,70 @@ pub fn query_grams(terms: &[String]) -> Vec<String> {
         }
     }
     set
+}
+
+/// 본문을 띄어쓰기 뺀 소문자로 (자리표 없이 — 있는지·몇 번인지만 볼 때). `normalize_with_map` 과 같은 결과
+fn normalize_fast(text: &str, out: &mut Vec<u8>) {
+    // 바이트마다: 소문자로 바꾼 값, 남길지(빈칸·붙임표·밑줄은 뺌), C2·E1·E2·E3 은 건너뛸 글자일 수 있어 따로 봄
+    const LOWER: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut c = 0;
+        while c < 256 {
+            t[c] = (c as u8).to_ascii_lowercase();
+            c += 1;
+        }
+        t
+    };
+    const KEEP: [u8; 256] = {
+        let mut t = [1u8; 256];
+        let skip = [b' ', b'\t', b'\n', 0x0B, 0x0C, b'\r', b'-', b'_'];
+        let mut k = 0;
+        while k < skip.len() {
+            t[skip[k] as usize] = 0;
+            k += 1;
+        }
+        t[0xC2] = 2;
+        t[0xE1] = 2;
+        t[0xE2] = 2;
+        t[0xE3] = 2;
+        t
+    };
+    let b = text.as_bytes();
+    out.clear();
+    out.resize(b.len(), 0);
+    let (mut w, mut i) = (0usize, 0usize);
+    while i < b.len() {
+        let c = b[i];
+        let k = KEEP[c as usize];
+        if k == 2 {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            let n = ch.len_utf8();
+            if !is_joiner(ch) {
+                out[w..w + n].copy_from_slice(&b[i..i + n]);
+                w += n;
+            }
+            i += n;
+            continue;
+        }
+        out[w] = LOWER[c as usize];
+        w += k as usize;
+        i += 1;
+    }
+    out.truncate(w);
+}
+
+/// 본문에 검색어가 모두 있으면 나온 횟수 (앞뒤 문장은 만들지 않음 — 빠름)
+pub fn verify_count(text: &str, terms: &[Vec<u8>], buf: &mut Vec<u8>) -> Option<u32> {
+    normalize_fast(text, buf);
+    let mut count = 0u32;
+    for t in terms.iter().filter(|t| !t.is_empty()) {
+        let n = memchr::memmem::find_iter(buf, t).take(1000).count() as u32;
+        if n == 0 {
+            return None;
+        }
+        count += n;
+    }
+    Some(count)
 }
 
 /// 본문을 띄어쓰기 뺀 소문자로 바꾸고, 바뀐 자리 → 원래 자리 표를 만듦
@@ -258,6 +325,74 @@ pub fn verify(text: &str, terms: &[Vec<u8>]) -> Option<(u32, String, Vec<(usize,
         .map(|(s, e)| (s - ws + pre.len(), e - ws + pre.len()))
         .collect();
     Some((count, snippet, marks))
+}
+
+/// 미리 보기 창용 — 색인해 둔 본문 (글, 글자 출처)
+pub fn body_of(conn: &Connection, path: &str) -> Option<(String, u8)> {
+    let (z, src): (Vec<u8>, i64) = conn
+        .query_row("SELECT b.z, d.src FROM docs d JOIN body b ON b.id = d.id WHERE d.path = ?1 AND d.status = 1", [path], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .ok()??;
+    let raw = lz4_flex::decompress_size_prepended(&z).ok()?;
+    Some((String::from_utf8(raw).ok()?, src as u8))
+}
+
+/// 본문에서 검색어가 나온 곳을 여러 군데 (앞뒤 문장과 표시 자리) — 총 횟수, 조각들
+pub fn passages(text: &str, terms: &[Vec<u8>], max: usize) -> (u32, Vec<(String, Vec<(usize, usize)>)>) {
+    let (norm, map) = normalize_with_map(text);
+    let mut occ: Vec<(usize, usize)> = Vec::new();
+    let mut count = 0u32;
+    for t in terms.iter().filter(|t| !t.is_empty()) {
+        for p in memchr::memmem::find_iter(&norm, t) {
+            count += 1;
+            if occ.len() < 2000 {
+                let s = map[p] as usize;
+                let last = map[p + t.len() - 1] as usize;
+                let e = last + text[last..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                occ.push((s, e));
+            }
+        }
+    }
+    occ.sort();
+    let mut out: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+    let mut covered = 0usize;
+    for &(fs, _) in &occ {
+        if out.len() >= max {
+            break;
+        }
+        if fs < covered {
+            continue;
+        }
+        let ws = floor_char(text, fs.saturating_sub(60).max(covered));
+        let ws = match text[ws..fs].find(char::is_whitespace) {
+            Some(sp) if sp < 20 && ws > covered => ws + sp + 1,
+            _ => ws,
+        };
+        let we = ceil_char(text, fs + 160);
+        let we = match text[fs.min(we)..we].rfind(char::is_whitespace) {
+            Some(sp) if we < text.len() && we - (fs + sp) < 20 => fs + sp,
+            _ => we,
+        };
+        let pre = if ws > 0 { "… " } else { "" };
+        let mut snip = String::with_capacity(we - ws + 8);
+        snip.push_str(pre);
+        snip.push_str(text[ws..we].trim_end());
+        if we < text.len() {
+            snip.push_str(" …");
+        }
+        let marks = occ
+            .iter()
+            .filter(|(s, e)| *s >= ws && *e <= ws + text[ws..we].trim_end().len())
+            .map(|(s, e)| (s - ws + pre.len(), e - ws + pre.len()))
+            .collect();
+        // 줄바꿈·탭은 빈칸으로 (한 바이트끼리라 표시 자리는 그대로)
+        let snip: String = snip.chars().map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c }).collect();
+        out.push((snip, marks));
+        covered = we;
+    }
+    (count, out)
 }
 
 /// 깃털파인더가 판독한 그림의 낱말 자리 (JSON, 기록한 크기, 기록한 고친 시각) — 미리보기 스레드가 따로 연 연결로 읽음
@@ -473,10 +608,28 @@ impl Store {
     /// 내용 검색. 최근 문서부터 확인하고, 시간·개수 한도에서 멈춤
     pub fn search(&self, terms: &[String], limit: usize, budget: Duration, cancel: &AtomicBool) -> (Vec<ContentHit>, bool) {
         let mut out = Vec::new();
+        let truncated = self.search_stream(terms, limit, budget, cancel, &mut |b: &[ContentHit]| {
+            out.extend_from_slice(b);
+            true
+        });
+        (out, truncated)
+    }
+
+    /// 내용 검색 — 최근 문서부터 조금씩 꺼내 여러 코어로 확인하고, 찾은 만큼 바로 `on_batch` 로 넘김
+    /// (`on_batch` 가 false 를 돌려주면 멈춤). 반환: 다 못 보고 멈췄는지
+    pub fn search_stream(
+        &self,
+        terms: &[String],
+        limit: usize,
+        budget: Duration,
+        cancel: &AtomicBool,
+        on_batch: &mut dyn FnMut(&[ContentHit]) -> bool,
+    ) -> bool {
+        use rayon::prelude::*;
         let grams = query_grams(terms);
         let needles: Vec<Vec<u8>> = terms.iter().map(|t| norm_term(t).into_bytes()).filter(|t| !t.is_empty()).collect();
         if grams.is_empty() || needles.is_empty() {
-            return (out, false);
+            return false;
         }
         let started = Instant::now();
         let q = grams.join(" ");
@@ -484,39 +637,87 @@ impl Store {
             let Ok(mut st) = self.conn.prepare_cached(
                 "SELECT d.id FROM docs d WHERE d.id IN (SELECT rowid FROM grams WHERE grams MATCH ?1) AND d.status = 1 ORDER BY d.mtime DESC",
             ) else {
-                return (out, false);
+                return false;
             };
             let rows = st.query_map([&q], |r| r.get::<_, i64>(0));
             match rows {
                 Ok(r) => r.flatten().collect(),
-                Err(_) => return (out, false),
+                Err(_) => return false,
             }
         };
         let Ok(mut st) = self
             .conn
             .prepare_cached("SELECT d.path, d.size, d.mtime, b.z, d.src FROM docs d JOIN body b ON b.id = d.id WHERE d.id = ?1")
         else {
-            return (out, false);
+            return false;
         };
-        let mut truncated = false;
-        for id in ids {
-            if out.len() >= limit || started.elapsed() > budget || cancel.load(Ordering::Relaxed) {
-                truncated = true;
-                break;
+        let mut found = 0usize;
+        let mut pos = 0usize;
+        // 처음엔 조금만 (첫 결과를 빨리), 갈수록 크게
+        let mut step = 16usize;
+        type Row = (String, i64, i64, Vec<u8>, i64);
+        let mut fetch = |pos: &mut usize, step: &mut usize| -> Vec<Row> {
+            let end = (*pos + *step).min(ids.len());
+            let mut rows = Vec::with_capacity(end - *pos);
+            for &id in &ids[*pos..end] {
+                let row = st
+                    .query_row([id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?))
+                    })
+                    .optional();
+                if let Ok(Some(r)) = row {
+                    rows.push(r);
+                }
             }
-            let row = st
-                .query_row([id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?))
-                })
-                .optional();
-            let Ok(Some((path, size, mtime, z, src))) = row else { continue };
-            let Ok(raw) = lz4_flex::decompress_size_prepended(&z) else { continue };
-            let Ok(text) = std::str::from_utf8(&raw) else { continue };
-            if let Some((count, snippet, marks)) = verify(text, &needles) {
-                out.push(ContentHit { path, size: size as u64, mtime: mtime as u32, count, snippet, marks, src: src as u8 });
+            *pos = end;
+            *step = (*step * 2).min(256);
+            rows
+        };
+        let needles = &needles;
+        // 앞뒤 문장은 앞쪽 결과만 바로 만들고, 나머지는 화면에 보일 때 (미리 보기 창이 읽음)
+        let check = |rows: Vec<Row>, eager: bool| -> Vec<ContentHit> {
+            let one = |buf: &mut Vec<u8>, (path, size, mtime, z, src): Row| -> Option<ContentHit> {
+                let raw = lz4_flex::decompress_size_prepended(&z).ok()?;
+                let text = std::str::from_utf8(&raw).ok()?;
+                let count = verify_count(text, needles, buf)?;
+                let (snippet, marks) = if eager { verify(text, needles).map(|(_, s, m)| (s, m)).unwrap_or_default() } else { Default::default() };
+                Some(ContentHit { path, size: size as u64, mtime: mtime as u32, count, snippet, marks, src: src as u8 })
+            };
+            rows.into_par_iter().map_init(Vec::new, one).flatten().collect()
+        };
+        let mut next = fetch(&mut pos, &mut step);
+        loop {
+            if next.is_empty() {
+                // 그새 바뀌어 한 묶음이 통째로 비었을 수 있음 — 남은 것이 있으면 계속
+                if pos >= ids.len() {
+                    break;
+                }
+                if started.elapsed() > budget || cancel.load(Ordering::Relaxed) {
+                    return true;
+                }
+                next = fetch(&mut pos, &mut step);
+                continue;
+            }
+            let rows = std::mem::take(&mut next);
+            let eager = found < SNIP_EAGER;
+            let more = pos < ids.len() && started.elapsed() <= budget && !cancel.load(Ordering::Relaxed);
+            // 이 묶음을 여러 코어로 확인하는 동안 다음 묶음을 꺼내 둠
+            let (mut hits, fetched) = std::thread::scope(|sc| {
+                let h = sc.spawn(|| check(rows, eager));
+                let f = if more { fetch(&mut pos, &mut step) } else { Vec::new() };
+                (h.join().unwrap_or_default(), f)
+            });
+            next = fetched;
+            hits.truncate(limit - found);
+            found += hits.len();
+            if !on_batch(&hits) {
+                return true;
+            }
+            if found >= limit || started.elapsed() > budget || cancel.load(Ordering::Relaxed) {
+                return pos < ids.len() || !next.is_empty();
             }
         }
-        (out, truncated)
+        false
     }
 }
 
@@ -547,6 +748,123 @@ mod tests {
         // 한 글자 한글은 낱자 조각으로
         assert_eq!(query_grams(&["법".into()]).len(), 1);
         assert!(query_grams(&["a".into()]).is_empty());
+    }
+
+    /// 내용 검색 측정 — `cargo test --release bench_content -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_content() {
+        let dir = std::env::temp_dir().join(format!("ffbench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("c.db");
+        let _ = std::fs::remove_file(&db);
+        let s = Store::open(&db).unwrap();
+        s.conn.execute_batch("PRAGMA synchronous=OFF;").unwrap();
+        // 흔한 낱말로 된 문서 (평균 약 12KB)
+        let words = [
+            "사업", "계획", "기술", "이전", "성과", "보고서", "예산", "운영", "지원", "결과", "투자", "기업", "대학", "연구", "개발", "특허", "시장",
+            "분석", "추진", "현황", "the", "report", "budget", "plan", "seed", "lab", "2026년", "제1조", "목적", "관련", "협약", "계약",
+        ];
+        let n = 20_000u32;
+        let mut rng = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let t = Instant::now();
+        for i in 0..n {
+            let mut text = String::new();
+            let len = 1500 + (next() % 1500) as usize;
+            for _ in 0..len {
+                text.push_str(words[(next() % words.len() as u64) as usize]);
+                text.push(if next() % 9 == 0 { '\n' } else { ' ' });
+            }
+            if i % 100 == 7 {
+                text.push_str(" 씨드랩 운영 결과 ");
+            }
+            s.put(&format!("/d/{i}.hwp"), text.len() as u64, 1_700_000_000 + i, ST_OK, &text, "", src::DOC).unwrap();
+        }
+        eprintln!("문서 {n}개 넣기 {:?}", t.elapsed());
+        {
+            // 어디에 시간이 드는지
+            let t = Instant::now();
+            let mut st = s.conn.prepare("SELECT d.path, d.size, d.mtime, b.z, d.src FROM docs d JOIN body b ON b.id = d.id WHERE d.id = ?1").unwrap();
+            let mut blobs = Vec::new();
+            for id in 1..=n as i64 {
+                let z: Vec<u8> = st.query_row([id], |r| r.get(3)).unwrap();
+                blobs.push(z);
+            }
+            let zb: usize = blobs.iter().map(|b| b.len()).sum();
+            eprintln!("꺼내기 {:?} ({} MB 압축)", t.elapsed(), zb >> 20);
+            let t = Instant::now();
+            let texts: Vec<Vec<u8>> = blobs.iter().map(|z| lz4_flex::decompress_size_prepended(z).unwrap()).collect();
+            let tb: usize = texts.iter().map(|b| b.len()).sum();
+            eprintln!("압축 풀기 {:?} ({} MB)", t.elapsed(), tb >> 20);
+            let t = Instant::now();
+            let mut buf = Vec::new();
+            let mut k = 0;
+            for x in &texts {
+                normalize_fast(std::str::from_utf8(x).unwrap(), &mut buf);
+                k += buf.len();
+            }
+            eprintln!("정규화 {:?} ({k})", t.elapsed());
+            let t = Instant::now();
+            for x in &texts {
+                let _ = normalize_with_map(std::str::from_utf8(x).unwrap());
+            }
+            eprintln!("자리표 정규화 {:?}", t.elapsed());
+        }
+        let cancel = AtomicBool::new(false);
+        for (q, limit) in [("씨드랩", 100_000), ("사업계획", 600), ("사업계획", 100_000), ("기술 이전 성과", 100_000), ("보고서", 100_000)] {
+            let t = Instant::now();
+            let mut first = None;
+            let mut total = 0;
+            let tr = s.search_stream(&[q.to_string()], limit, Duration::from_secs(60), &cancel, &mut |b| {
+                if first.is_none() && !b.is_empty() {
+                    first = Some(t.elapsed());
+                }
+                total += b.len();
+                true
+            });
+            eprintln!("{q:>12} (상한 {limit:>6}): {total:>6}개, 첫 결과 {:?}, 전체 {:?}, 잘림 {tr}", first.unwrap_or_default(), t.elapsed());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fast_normalize_same() {
+        let samples = [
+            "SEED Lab 사업\t결과\r\n보고서 — seed-lab_2026 · 기술‧이전・성과\u{3000}끝\u{a0}\u{2010}x\u{2011}y\u{85}z",
+            "日本語テキスト ＡＢＣ ｱｲｳ 😀 emoji\u{1680}a\u{2028}b\u{202f}c\u{205f}d",
+            "",
+            "   ",
+        ];
+        let mut buf = Vec::new();
+        for t in samples {
+            normalize_fast(t, &mut buf);
+            assert_eq!(buf, normalize_with_map(t).0, "{t}");
+        }
+        let terms = [norm_term("seed lab").into_bytes(), norm_term("기술이전").into_bytes()];
+        assert_eq!(verify_count(samples[0], &terms, &mut buf), Some(3));
+        assert_eq!(verify_count(samples[1], &terms, &mut buf), None);
+    }
+
+    #[test]
+    fn many_passages() {
+        let text = format!("첫머리 SEED Lab 소개.\n{}중간에 seed-lab 다시.\n{}끝에 seed lab", "가".repeat(300), "나".repeat(300));
+        let (n, ps) = passages(&text, &[norm_term("seed lab").into_bytes()], 5);
+        assert_eq!(n, 3);
+        assert_eq!(ps.len(), 3);
+        for (snip, marks) in &ps {
+            assert!(!snip.contains('\n'));
+            assert_eq!(marks.len(), 1, "{snip}");
+            let (s, e) = marks[0];
+            assert_eq!(snip[s..e].to_lowercase().replace('-', " "), "seed lab");
+        }
+        let (_, ps) = passages(&text, &[norm_term("seed lab").into_bytes()], 2);
+        assert_eq!(ps.len(), 2);
     }
 
     #[test]

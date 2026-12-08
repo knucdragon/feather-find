@@ -314,6 +314,22 @@ fn fast_and_engine(dir: &str, files: &[(String, u64, u32)], check: &mut impl FnM
     check(n > 1000 && took < Duration::from_secs(60), "엔진 고속 첫 색인");
     let res = eng.query_sync("seed lab", true, false);
     check(res.hits.len() >= 3, "엔진 검색 (고속 색인으로)");
+    // 속도·메모리 (이 PC 드라이브 전체 목록으로)
+    let t = Instant::now();
+    while eng.fold_bytes() == 0 && t.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("  검색 띠 {} MB · 프로그램 메모리 {:?} MB", eng.fold_bytes() >> 20, crate::platform::mem_usage().map(|m| m >> 20));
+    let mut worst = Duration::ZERO;
+    for qs in ["seed lab", "보고서", "ㅅㅇㄱㅎ", "*.dll", "e", "system32 drivers"] {
+        let _ = eng.query_sync(qs, true, false);
+        let t = Instant::now();
+        let r = eng.query_sync(qs, true, false);
+        let el = t.elapsed();
+        worst = worst.max(el);
+        println!("  검색 '{qs}': {}개 {:?}", r.hits.len(), el);
+    }
+    check(worst < Duration::from_millis(1500), "이름 검색 속도");
     eng.save_all();
     eng.shutdown();
     std::thread::sleep(Duration::from_millis(500));

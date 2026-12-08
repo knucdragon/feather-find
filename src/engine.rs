@@ -98,7 +98,11 @@ pub struct SearchReq {
     pub content: bool,
 }
 
-#[derive(Default)]
+/// 내용 결과 상한·시간 (찾는 대로 흘려 보내므로 넉넉히 — 결과가 잘리지 않게)
+const CONTENT_LIMIT: usize = 5000;
+const CONTENT_BUDGET: Duration = Duration::from_secs(4);
+
+#[derive(Default, Clone)]
 pub struct SearchRes {
     pub seq: u64,
     pub text: String,
@@ -110,12 +114,12 @@ pub struct SearchRes {
     pub content_done: bool,
     pub content_truncated: bool,
     pub ms: f32,
+    #[allow(dead_code)] // 결과를 만들 때의 색인 변경 횟수 (기록용)
     pub changes: u64,
     /// 검색어 없이 보여 주는 최근 문서
     pub recent: bool,
     pub sort: SortBy,
     pub filter: Filter,
-    pub content_on: bool,
     pub phrase: bool,
 }
 
@@ -155,6 +159,8 @@ pub struct ContentStats {
 
 pub struct Engine {
     pub dir: PathBuf,
+    /// 내가 쓰는 파일 (연 파일·윈도 최근 항목) — 관련도 순위에
+    pub usage: crate::usage::Usage,
     pub slots: RwLock<Vec<Arc<Slot>>>,
     pub settings: RwLock<Settings>,
     /// 색인이 바뀔 때마다 증가 (결과 다시 계산 판단용)
@@ -170,6 +176,12 @@ pub struct Engine {
     queue_cv: Condvar,
     pub cstats: ContentStats,
     pub content_paused: AtomicBool,
+    /// 저절로 쉬는 까닭 (0 없음 · 1 전체 화면 · 2 배터리 — 배터리는 글자 판독만 쉼)
+    pub auto_pause: AtomicU8,
+    /// 창이 보이는지, 숨긴 시각(초), 숨겨 둔 동안 메모리를 반납했는지
+    visible: AtomicBool,
+    hidden_at: AtomicU64,
+    trimmed: AtomicBool,
     quitting: AtomicBool,
     /// 고속 색인 상태 (0 모름 · 1 도우미 없음 · 2 쓸 수 있음 · 3 도우미가 낡음)
     pub fast_state: AtomicU8,
@@ -228,6 +240,7 @@ impl Engine {
         let store_r = open_store(&db);
         let docs = store_r.as_ref().map(|s| s.count_ok()).unwrap_or(0);
         let eng = Arc::new(Engine {
+            usage: crate::usage::Usage::load(&dir),
             dir: dir.clone(),
             slots: RwLock::new(Vec::new()),
             settings: RwLock::new(settings.clone()),
@@ -243,6 +256,10 @@ impl Engine {
             queue_cv: Condvar::new(),
             cstats: ContentStats::default(),
             content_paused: AtomicBool::new(false),
+            auto_pause: AtomicU8::new(0),
+            visible: AtomicBool::new(true),
+            hidden_at: AtomicU64::new(0),
+            trimmed: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
             fast_state: AtomicU8::new(0),
             fast_busy: AtomicBool::new(false),
@@ -268,7 +285,18 @@ impl Engine {
             let e = eng.clone();
             std::thread::Builder::new().name("관리".into()).spawn(move || e.maint_loop()).ok();
         }
+        {
+            let e = eng.clone();
+            std::thread::Builder::new().name("쉼 살피기".into()).spawn(move || e.pause_loop()).ok();
+        }
         eng
+    }
+
+    /// 알림 영역에서 조용히 시작 — 창을 열기 전까지 검색 띠를 만들지 않음 (메모리·부팅 부하 줄임)
+    pub fn start_hidden(&self) {
+        self.visible.store(false, Ordering::Relaxed);
+        self.hidden_at.store(now_secs(), Ordering::Relaxed);
+        self.trimmed.store(true, Ordering::Relaxed);
     }
 
     pub fn set_repaint(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -348,6 +376,7 @@ impl Engine {
                 slot.set_state(SlotState::Ready);
                 self.repaint();
                 self.start_watch(&slot);
+                self.refold(&slot);
                 // 고속 색인: 꺼져 있던 동안 바뀐 것을 변경 기록으로 바로 따라잡음 (다시 훑지 않음)
                 match self.catch_up(&slot) {
                     CatchUp::Done => {
@@ -422,6 +451,7 @@ impl Engine {
             self.bump();
             self.repaint();
             self.save_slot(slot);
+            self.refold(slot);
             self.reconcile_content(slot);
             return;
         }
@@ -459,6 +489,7 @@ impl Engine {
         self.bump();
         self.repaint();
         self.save_slot(slot);
+        self.refold(slot);
         self.reconcile_content(slot);
     }
 
@@ -510,6 +541,7 @@ impl Engine {
         self.bump();
         self.repaint();
         self.save_slot(slot);
+        self.refold(slot);
         self.reconcile_content(slot);
     }
 
@@ -762,6 +794,68 @@ impl Engine {
         }
     }
 
+    /// 이름 검색용 접은 이름 띠를 새로 만듦 (읽기 잠금만 — 검색과 함께 돌 수 있음)
+    /// 숨겨 두어 메모리를 반납한 동안은 만들지 않음 (창을 열 때 만듦)
+    fn refold(&self, slot: &Slot) {
+        if self.trimmed.load(Ordering::Relaxed) {
+            return;
+        }
+        let g = slot.seg.read();
+        let had_all = g.fold.get(true).is_some();
+        g.fold.set(false, Arc::new(crate::fold::Fold::build(&g, false)));
+        if had_all {
+            g.fold.set(true, Arc::new(crate::fold::Fold::build(&g, true)));
+        }
+    }
+
+    /// 창을 보이거나 숨김 — 숨긴 뒤 5분이 지나면 메모리를 반납하고, 다시 보이면 바로 검색 띠를 만듦
+    pub fn set_visible(self: &Arc<Self>, on: bool) {
+        let was = self.visible.swap(on, Ordering::Relaxed);
+        if !on {
+            if was {
+                self.hidden_at.store(now_secs(), Ordering::Relaxed);
+            }
+            return;
+        }
+        if self.trimmed.swap(false, Ordering::Relaxed) {
+            let e = self.clone();
+            std::thread::spawn(move || {
+                for s in e.slots.read().clone() {
+                    if s.state() == SlotState::Ready {
+                        e.refold(&s);
+                    }
+                }
+            });
+        }
+    }
+
+    /// 검색 띠가 쓰는 메모리 (바이트)
+    pub fn fold_bytes(&self) -> usize {
+        self.slots.read().iter().map(|s| s.seg.read().fold.bytes()).sum()
+    }
+
+    /// 전체 화면(발표·영상·게임)·배터리를 살펴 내용 읽기를 저절로 쉼 (10초마다)
+    fn pause_loop(self: Arc<Self>) {
+        loop {
+            if self.quitting.load(Ordering::Relaxed) {
+                return;
+            }
+            let v = if crate::platform::fullscreen_busy() {
+                1
+            } else if crate::platform::on_battery() {
+                2
+            } else {
+                0
+            };
+            let old = self.auto_pause.swap(v, Ordering::Relaxed);
+            if old != v {
+                self.queue_cv.notify_all();
+                self.repaint();
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    }
+
     // ───────────── 고속 색인 (NTFS 디스크 목록·변경 기록) ─────────────
 
     /// 고속 색인을 쓸 드라이브면 드라이브 문자
@@ -977,6 +1071,7 @@ impl Engine {
             // 판독 언어가 새로 생김 → 못 읽었던 그림을 다시
             self.rescan_content();
         }
+        self.usage.refresh_recent();
         self.repaint();
         let mut tick = 0u64;
         loop {
@@ -987,6 +1082,32 @@ impl Engine {
             tick += 1;
             if tick % 20 == 0 {
                 self.save_all();
+            }
+            if tick % 10 == 0 {
+                self.usage.refresh_recent();
+            }
+            // 창을 숨긴 지 5분 → 검색 띠를 버리고 메모리 반납 (다시 열면 바로 다시 만듦)
+            let hidden = !self.visible.load(Ordering::Relaxed);
+            if hidden && !self.trimmed.load(Ordering::Relaxed) && now_secs().saturating_sub(self.hidden_at.load(Ordering::Relaxed)) >= 300 {
+                self.trimmed.store(true, Ordering::Relaxed);
+                for s in self.slots.read().iter() {
+                    s.seg.read().fold.clear();
+                }
+                crate::platform::trim_memory();
+            }
+            // 접은 이름 띠: 없거나 새로 붙은 항목이 많으면 다시 (검색 때 하나씩 확인할 몫을 줄임)
+            if !self.trimmed.load(Ordering::Relaxed) {
+                for s in self.slots.read().clone() {
+                    if s.state() == SlotState::Ready {
+                        let (len, covered) = {
+                            let g = s.seg.read();
+                            (g.len(), g.fold.get(false).map(|f| f.n as usize))
+                        };
+                        if covered.map(|c| len - c.min(len) > 20_000.max(len / 20)).unwrap_or(true) {
+                            self.refold(&s);
+                        }
+                    }
+                }
             }
             let minutes = self.settings.read().rescan_minutes.max(5) as u64;
             let slots = self.slots.read().clone();
@@ -1349,8 +1470,9 @@ impl Engine {
                     if self.quitting.load(Ordering::Relaxed) {
                         return;
                     }
-                    if !self.content_paused.load(Ordering::Relaxed) {
-                        if let Some(top) = q.0.peek() {
+                    let auto = self.auto_pause.load(Ordering::Relaxed);
+                    if !self.content_paused.load(Ordering::Relaxed) && auto != 1 {
+                        if let Some(top) = q.0.peek().filter(|t| !(t.ocr && auto == 2)) {
                             if top.ready_at <= now_secs() {
                                 let it = q.0.pop().unwrap();
                                 q.1.remove(&it.path);
@@ -1533,7 +1655,6 @@ impl Engine {
                 sort: req.sort,
                 filter: req.filter.clone(),
                 changes,
-                content_on: req.content,
                 phrase: req.phrase,
                 ..Default::default()
             };
@@ -1560,6 +1681,20 @@ impl Engine {
                     res.hits = hits;
                     res.name_count = res.hits.len();
                     let lookup = |id: u16| segs.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
+                    if req.sort == SortBy::Relevance {
+                        self.usage.apply(&mut res.hits, &lookup, now);
+                    }
+                    // 결과가 많으면 위쪽만 먼저 줄 세워 바로 보여 주고, 다 줄 세운 것은 이어서
+                    if res.hits.len() > 6000 && req.sort != SortBy::Path {
+                        search::sort_top(&mut res.hits, req.sort, &lookup, 1500);
+                        let mut early = res.clone();
+                        early.ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        early.content_done = !(req.content && !q.content_terms.is_empty());
+                        self.publish(early);
+                        if !rx.is_empty() {
+                            continue;
+                        }
+                    }
                     search::sort_hits(&mut res.hits, req.sort, &lookup);
                 }
             }
@@ -1571,30 +1706,32 @@ impl Engine {
                 continue;
             }
             // 이름 결과 먼저 보여 주고, 내용 결과를 더함
-            let quick = SearchRes {
-                seq: res.seq,
-                text: res.text.clone(),
-                hits: res.hits.clone(),
-                gens: res.gens.clone(),
-                name_count: res.name_count,
-                ms: res.ms,
-                changes: res.changes,
-                sort: res.sort,
-                filter: res.filter.clone(),
-                content_on: true,
-                content_done: false,
-                phrase: res.phrase,
-                ..Default::default()
-            };
+            let quick = res.clone();
             self.publish(quick);
-            let (chits, truncated) = match self.store_r.lock().as_ref() {
-                Some(s) => s.search(&q.content_terms, 600, Duration::from_millis(1500), &self.cancel_content),
-                None => (Vec::new(), false),
+            // 내용 결과는 찾는 대로 흘려 보냄 (최근 문서부터) — 첫 묶음은 바로, 그다음은 0.12초마다
+            let mut chits: Vec<ContentHit> = Vec::new();
+            let mut shown = 0usize;
+            let mut last = Instant::now();
+            let mut where_cache = HashMap::new();
+            let truncated = match self.store_r.lock().as_ref() {
+                Some(s) => s.search_stream(&q.content_terms, CONTENT_LIMIT, CONTENT_BUDGET, &self.cancel_content, &mut |b| {
+                    chits.extend_from_slice(b);
+                    if chits.len() > shown && (shown == 0 || last.elapsed() > Duration::from_millis(120)) {
+                        let mut part = res.clone();
+                        self.merge_content(&mut part, chits.clone(), &q, now, &mut where_cache);
+                        part.ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.publish(part);
+                        shown = chits.len();
+                        last = Instant::now();
+                    }
+                    rx.is_empty()
+                }),
+                None => false,
             };
-            if self.cancel_content.load(Ordering::SeqCst) && !rx.is_empty() {
+            if !rx.is_empty() {
                 continue;
             }
-            self.merge_content(&mut res, chits, &q, now);
+            self.merge_content(&mut res, chits, &q, now, &mut where_cache);
             res.content_truncated = truncated;
             res.content_done = true;
             res.ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1613,7 +1750,6 @@ impl Engine {
             sort: SortBy::Relevance,
             filter: filter.clone(),
             changes: self.changes.load(Ordering::Relaxed),
-            content_on: content,
             phrase,
             ..Default::default()
         };
@@ -1628,6 +1764,7 @@ impl Engine {
             res.hits = search::search_names(&segs, &q, &filter, now, None);
             res.name_count = res.hits.len();
             let lookup = |id: u16| segs.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
+            self.usage.apply(&mut res.hits, &lookup, now);
             search::sort_hits(&mut res.hits, SortBy::Relevance, &lookup);
         }
         if content && !q.content_terms.is_empty() {
@@ -1636,7 +1773,7 @@ impl Engine {
                 Some(s) => s.search(&q.content_terms, 400, Duration::from_millis(1500), &cancel),
                 None => (Vec::new(), false),
             };
-            self.merge_content(&mut res, chits, &q, now);
+            self.merge_content(&mut res, chits, &q, now, &mut HashMap::new());
             res.content_truncated = truncated;
         }
         res.content_done = true;
@@ -1645,7 +1782,8 @@ impl Engine {
     }
 
     /// 내용 결과를 이름 결과에 합침 (같은 파일이면 '제목·내용 모두')
-    fn merge_content(&self, res: &mut SearchRes, chits: Vec<ContentHit>, q: &Query, now: u32) {
+    /// `cache`: 경로 → (조각 번호, 항목) — 찾는 대로 여러 번 합칠 때 다시 찾지 않게
+    fn merge_content(&self, res: &mut SearchRes, chits: Vec<ContentHit>, q: &Query, now: u32, cache: &mut HashMap<String, Option<(usize, u32)>>) {
         let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
         let guards: Vec<_> = slots.iter().map(|s| (s.id, s.seg.read())).collect();
         let mut pos: HashMap<(u16, u32), usize> = HashMap::with_capacity(res.hits.len());
@@ -1654,20 +1792,23 @@ impl Engine {
         }
         let f = &res.filter;
         let mut kept = Vec::new();
+        let mut fresh: Vec<Hit> = Vec::new();
         for ch in chits {
             // 가장 긴 뿌리 경로에 속하는 조각
-            let mut best: Option<(usize, u32)> = None;
-            for (k, (_, g)) in guards.iter().enumerate() {
-                if let Some(rel) = g.relative(&ch.path) {
-                    let _ = rel;
-                    if let Some(i) = g.lookup(&ch.path) {
-                        let better = best.map(|(b, _)| g.root_path.len() > guards[b].1.root_path.len()).unwrap_or(true);
-                        if better {
-                            best = Some((k, i));
+            let best = *cache.entry(ch.path.clone()).or_insert_with(|| {
+                let mut best: Option<(usize, u32)> = None;
+                for (k, (_, g)) in guards.iter().enumerate() {
+                    if g.relative(&ch.path).is_some() {
+                        if let Some(i) = g.lookup(&ch.path) {
+                            let better = best.map(|(b, _)| g.root_path.len() > guards[b].1.root_path.len()).unwrap_or(true);
+                            if better {
+                                best = Some((k, i));
+                            }
                         }
                     }
                 }
-            }
+                best
+            });
             let Some((k, idx)) = best else { continue };
             let (sid, g) = (&guards[k].0, &guards[k].1);
             if !f.slots.is_empty() && !f.slots.contains(sid) {
@@ -1699,13 +1840,17 @@ impl Engine {
                 }
                 None => {
                     let base = search::base_score(g, idx, g.name(idx), flags, now);
-                    res.hits.push(Hit { slot: *sid, idx, score: cscore + base, m: M_CONTENT, extra: ci });
+                    fresh.push(Hit { slot: *sid, idx, score: cscore + base, m: M_CONTENT, extra: ci });
                 }
             }
         }
         res.content_count = kept.len();
         res.contents = kept;
         let lookup = |id: u16| guards.iter().find(|(i, _)| *i == id).map(|(_, s)| &**s);
+        if res.sort == SortBy::Relevance {
+            self.usage.apply(&mut fresh, &lookup, now);
+        }
+        res.hits.extend(fresh);
         search::sort_hits(&mut res.hits, res.sort, &lookup);
         let _ = M_NAME;
     }

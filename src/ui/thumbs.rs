@@ -101,6 +101,15 @@ impl Thumbs {
         Thumbs { cache: HashMap::new(), order: VecDeque::new(), bytes: 0, q, done }
     }
 
+    /// 모두 비움 (창을 숨길 때 — 메모리 반납)
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.order.clear();
+        self.bytes = 0;
+        self.q.jobs.lock().clear();
+        self.done.lock().clear();
+    }
+
     fn evict(&mut self) {
         while (self.bytes > BUDGET || self.order.len() > 400) && self.order.len() > 1 {
             let Some(old) = self.order.pop_front() else { break };

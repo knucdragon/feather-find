@@ -339,7 +339,16 @@ fn fast_and_engine(dir: &str, files: &[(String, u64, u32)], check: &mut impl FnM
     let _ = std::fs::write(&z, "따라잡기");
     let eng2 = crate::engine::Engine::start();
     let took = wait_ready(&eng2, 60);
-    let log = std::fs::read_to_string(data.join("log.txt")).unwrap_or_default();
+    // 준비된 뒤 곧바로 따라잡음 — 기록이 남을 때까지 잠깐 기다림
+    let t = Instant::now();
+    let mut log = String::new();
+    while t.elapsed() < Duration::from_secs(10) {
+        log = std::fs::read_to_string(data.join("log.txt")).unwrap_or_default();
+        if log.contains("변경 기록으로 따라잡음") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let caught = log.contains("변경 기록으로 따라잡음");
     println!("  다시 켬: {took:?}, 따라잡음 기록 {caught}");
     let found = (0..50).any(|_| {

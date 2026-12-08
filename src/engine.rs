@@ -376,19 +376,22 @@ impl Engine {
                 slot.set_state(SlotState::Ready);
                 self.repaint();
                 self.start_watch(&slot);
-                self.refold(&slot);
                 // 고속 색인: 꺼져 있던 동안 바뀐 것을 변경 기록으로 바로 따라잡음 (다시 훑지 않음)
+                // 검색 띠는 따라잡은 뒤에 만듦 (새로 붙은 것까지 띠에 들게)
                 match self.catch_up(&slot) {
                     CatchUp::Done => {
+                        self.refold(&slot);
                         self.reconcile_content(&slot);
                         return;
                     }
                     CatchUp::Rebuild => {
+                        self.refold(&slot);
                         self.verify(&slot);
                         return;
                     }
                     CatchUp::Unavailable => {}
                 }
+                self.refold(&slot);
                 self.reconcile_content(&slot);
                 if age > VERIFY_AFTER_SECS {
                     self.verify(&slot);

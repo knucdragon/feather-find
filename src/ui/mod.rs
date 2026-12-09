@@ -23,6 +23,9 @@ use theme::Pal;
 
 const CARD_H: f32 = 86.0;
 const ROW_H: f32 = 28.0;
+/// 설정 화면: 맨 위 띠 높이, 내용 너비
+const SETTINGS_HEAD_H: f32 = 56.0;
+const SETTINGS_W: f32 = 820.0;
 /// 목록에서 날짜·크기 칸 너비
 const DATE_W: f32 = 132.0;
 const SIZE_W: f32 = 84.0;
@@ -1635,18 +1638,46 @@ impl App {
 
     // ───────────── 설정 ─────────────
 
-    fn settings_page(&mut self, ui: &mut Ui) {
+    /// 설정 맨 위 (내려도 늘 보임): ← 검색으로 돌아가기 · 설정
+    fn settings_head(&mut self, ui: &mut Ui) {
         let p = self.pal;
+        let full = ui.max_rect();
+        let cy = full.center().y;
+        let w = full.width().min(SETTINGS_W);
+        let x0 = full.left() + ((full.width() - w) / 2.0).max(0.0) + 8.0;
+        ui.painter().line_segment([egui::pos2(full.left(), full.bottom() - 0.5), egui::pos2(full.right(), full.bottom() - 0.5)], Stroke::new(1.0, p.line));
+        // 돌아가기 단추
+        let g = ui.painter().layout_no_wrap("검색으로 돌아가기".into(), theme::bold(13.0), p.accent);
+        let br = Rect::from_min_size(egui::pos2(x0 - 6.0, cy - 17.0), Vec2::new(g.size().x + 44.0, 34.0));
+        let resp = ui.interact(br, ui.scope_id().with("settings-back"), Sense::click());
+        ui.painter().rect_filled(br, 10, if resp.hovered() { p.accent_soft } else { p.bg_sub });
+        ui.painter().rect_stroke(br, 10, Stroke::new(1.0, if resp.hovered() { p.accent } else { p.line }), StrokeKind::Inside);
+        // ← 그림 (꺾쇠 + 줄)
+        let a = egui::pos2(br.left() + 18.0, cy);
+        let st = Stroke::new(2.0, p.accent);
+        ui.painter().line_segment([a, a + Vec2::new(10.0, 0.0)], st);
+        ui.painter().line_segment([a, a + Vec2::new(5.0, -5.0)], st);
+        ui.painter().line_segment([a, a + Vec2::new(5.0, 5.0)], st);
+        ui.painter().galley(egui::pos2(br.left() + 34.0, cy - g.size().y / 2.0), g, p.accent);
+        if resp.on_hover_text("Esc").clicked() {
+            self.page = Page::Search;
+            self.focus_search = true;
+        }
+        // 제목
+        let tg = ui.painter().layout_no_wrap("설정".into(), theme::title(19.0), p.text);
+        ui.painter().galley(egui::pos2(br.right() + 16.0, cy - tg.size().y / 2.0), tg, p.text);
+        ui.painter().text(egui::pos2(x0 + w - 24.0, cy), Align2::RIGHT_CENTER, "Esc 로도 돌아감", theme::body(12.0), p.text3);
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let w = ui.available_width().min(820.0);
+            let w = ui.available_width().min(SETTINGS_W);
             let pad = ((ui.available_width() - w) / 2.0).max(0.0);
-            ui.add_space(18.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.add_space(pad + 8.0);
                 ui.vertical(|ui| {
                     ui.set_width(w - 16.0);
-                    ui.label(egui::RichText::new("설정").font(theme::title(22.0)).color(p.text));
-                    ui.add_space(14.0);
                     self.section_places(ui);
                     ui.add_space(14.0);
                     self.section_content(ui);
@@ -2104,6 +2135,7 @@ impl eframe::App for App {
                 egui::CentralPanel::no_frame().show(ui, |ui| self.results(ui));
             }
             Page::Settings => {
+                egui::Panel::top("settings-head").exact_size(SETTINGS_HEAD_H).frame(Frame::NONE.fill(p.bg)).show(ui, |ui| self.settings_head(ui));
                 egui::CentralPanel::no_frame().show(ui, |ui| self.settings_page(ui));
             }
             Page::Welcome => {

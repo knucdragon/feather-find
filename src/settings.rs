@@ -75,6 +75,14 @@ pub struct Settings {
     pub first_run_done: bool,
     /// 변경 감시가 안 되는 드라이브(네트워크·일부 클라우드)를 다시 훑는 간격(분)
     pub rescan_minutes: u32,
+    /// '최근에 고친 문서'에 내가 고친 문서 보이기 (끄면 창을 열어도 목록이 안 보임 — 검색 결과에는 늘 나옴)
+    pub recent_mine: bool,
+    /// '최근에 고친 문서'에 다른 사람이 고친 문서도 보이기 (검색 결과에는 늘 나옴)
+    pub recent_others: bool,
+    /// 내 이름 (문서에 '마지막으로 저장한 사람'으로 적히는 이름) — 더한 것
+    pub my_names: Vec<String>,
+    /// 저절로 찾은 이름 중 내가 아니라고 뺀 것
+    pub not_me: Vec<String>,
     /// OpenGL 대신 DirectX 로 그림 (OpenGL 2.0 이 없는 PC에서 처음 한 번 실패하면 저절로 켜짐)
     pub directx: bool,
     /// 창 크기
@@ -105,6 +113,10 @@ impl Default for Settings {
             autostart: true,
             first_run_done: false,
             rescan_minutes: 30,
+            recent_mine: true,
+            recent_others: false,
+            my_names: Vec::new(),
+            not_me: Vec::new(),
             directx: false,
             win_w: 980.0,
             win_h: 720.0,

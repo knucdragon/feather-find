@@ -121,6 +121,9 @@ pub struct SearchRes {
     pub sort: SortBy,
     pub filter: Filter,
     pub phrase: bool,
+    /// '최근에 고친 문서'에서 숨긴 수 (내가 고친 것, 다른 사람이 고친 것)
+    pub hidden_mine: usize,
+    pub hidden_others: usize,
 }
 
 /// 내용 색인 대기열 항목
@@ -161,6 +164,10 @@ pub struct Engine {
     pub dir: PathBuf,
     /// 내가 쓰는 파일 (연 파일·윈도 최근 항목) — 관련도 순위에
     pub usage: crate::usage::Usage,
+    /// 최근 문서의 '마지막으로 저장한 사람'
+    pub editors: crate::editors::Editors,
+    /// 내 이름들 (비교용으로 다듬은 것) — 고친 사람 읽기 스레드가 새로 만듦
+    my_names: RwLock<std::collections::HashSet<String>>,
     pub slots: RwLock<Vec<Arc<Slot>>>,
     pub settings: RwLock<Settings>,
     /// 색인이 바뀔 때마다 증가 (결과 다시 계산 판단용)
@@ -243,6 +250,8 @@ impl Engine {
         let docs = store_r.as_ref().map(|s| s.count_ok()).unwrap_or(0);
         let eng = Arc::new(Engine {
             usage: crate::usage::Usage::load(&dir),
+            editors: crate::editors::Editors::load(&dir),
+            my_names: RwLock::new(Default::default()),
             dir: dir.clone(),
             slots: RwLock::new(Vec::new()),
             settings: RwLock::new(settings.clone()),
@@ -291,6 +300,10 @@ impl Engine {
         {
             let e = eng.clone();
             std::thread::Builder::new().name("쉼 살피기".into()).spawn(move || e.pause_loop()).ok();
+        }
+        {
+            let e = eng.clone();
+            std::thread::Builder::new().name("고친 사람".into()).spawn(move || e.editor_loop()).ok();
         }
         eng
     }
@@ -895,6 +908,138 @@ impl Engine {
         added
     }
 
+    /// 내가 고친 문서인가 — 문서에 적힌 '마지막으로 저장한 사람'이 내 이름이면.
+    /// 그 기록이 없거나 아직 못 읽었으면: 공유 드라이브는 내가 연 적 있을 때만, 내 PC 안은 내 것으로
+    fn is_mine(&self, seg: &crate::index::Segment, idx: u32, kind: DriveKind, names: &HashSet<String>) -> bool {
+        let path = seg.path_of(idx);
+        let mt = seg.mtime.get(idx as usize).copied().unwrap_or(0);
+        if let Some(Some(who)) = self.editors.get(&path, mt) {
+            // 내 이름을 하나도 모르면 가릴 수 없음 → 보임
+            return names.is_empty() || names.contains(&crate::editors::norm(&who));
+        }
+        let f = seg.flags[idx as usize];
+        if crate::editors::shared_place(kind, f, &path) {
+            self.usage.opened_by_me(&path, seg.name(idx))
+        } else {
+            true
+        }
+    }
+
+    /// 이 이름이 내 이름인가
+    pub fn is_my_name(&self, n: &str) -> bool {
+        self.my_names.read().contains(&crate::editors::norm(n))
+    }
+
+        /// 내 이름들 다시 만들기: 오피스·윈도 이름 + 내 문서에 가장 많이 적힌 이름 + 설정에서 더한 것 − 뺀 것
+    pub fn refresh_my_names(&self) {
+        let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.state() == SlotState::Ready).cloned().collect();
+        let learned = self.editors.learned(&|p: &str| {
+            slots
+                .iter()
+                .filter(|s| s.seg.read().relative(p).is_some())
+                .max_by_key(|s| s.path.len())
+                .map(|s| {
+                    let g = s.seg.read();
+                    let kind = s.cfg.read().kind;
+                    g.lookup(p).map(|i| crate::editors::my_place(&g, i, kind)).unwrap_or(false)
+                })
+                .unwrap_or(false)
+        });
+        let st = self.settings.read();
+        let not_me: HashSet<String> = st.not_me.iter().map(|n| crate::editors::norm(n)).collect();
+        let mut names: HashSet<String> = HashSet::new();
+        for n in self.editors.system().iter().chain(learned.iter()).chain(st.my_names.iter()) {
+            let k = crate::editors::norm(n);
+            if !k.is_empty() && !not_me.contains(&k) {
+                names.insert(k);
+            }
+        }
+        *self.my_names.write() = names;
+    }
+
+    /// 내 이름들 (보여 주기용): (이름, 어디서 — 0 설정에서 더함 · 1 오피스·윈도 · 2 저절로 배움)
+    pub fn my_names_list(&self) -> Vec<(String, u8)> {
+        let st = self.settings.read();
+        let not_me: HashSet<String> = st.not_me.iter().map(|n| crate::editors::norm(n)).collect();
+        let have = self.my_names.read().clone();
+        let mut out: Vec<(String, u8)> = Vec::new();
+        let mut seen = HashSet::new();
+        for n in &st.my_names {
+            if seen.insert(crate::editors::norm(n)) {
+                out.push((n.clone(), 0));
+            }
+        }
+        for n in self.editors.system() {
+            let k = crate::editors::norm(n);
+            if !not_me.contains(&k) && seen.insert(k) {
+                out.push((n.clone(), 1));
+            }
+        }
+        // 저절로 배운 이름: 내 이름 목록에 있는데 위 둘이 아닌 것 (문서에 적힌 모양으로)
+        for (n, _) in self.editors.names_seen() {
+            let k = crate::editors::norm(&n);
+            if have.contains(&k) && seen.insert(k) {
+                out.push((n, 2));
+            }
+        }
+        out
+    }
+
+    /// 최근 문서의 '마지막으로 저장한 사람' 읽기 (30초마다, 새로 고쳐진 한글·오피스 문서만, 쉬는 낮은 우선순위)
+    fn editor_loop(self: Arc<Self>) {
+        crate::platform::background_thread(true);
+        let mut tick = 0u64;
+        loop {
+            if self.quitting.load(Ordering::Relaxed) {
+                return;
+            }
+            let n = self.editor_pass(tick);
+            tick += 1;
+            std::thread::sleep(Duration::from_secs(if n >= 300 { 2 } else { 30 }));
+        }
+    }
+
+    /// 한 번 훑기 — 새로 읽은 수
+    fn editor_pass(&self, tick: u64) -> usize {
+        let now = now_secs() as u32;
+        // 최근 30일 문서 중 고친 사람 기록이 있을 수 있는 것 (클라우드 전용 파일은 내려받게 되므로 읽지 않음)
+        let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.state() == SlotState::Ready).cloned().collect();
+        let mut items: Vec<(String, u32)> = Vec::new();
+        for s in &slots {
+            // 클라우드 드라이브는 '내용'을 켠 곳만 (읽으면 내려받을 수 있음 — 그 밖은 '내가 연 적 있는지'로 가림)
+            {
+                let c = s.cfg.read();
+                if c.kind == DriveKind::Cloud && !c.content {
+                    continue;
+                }
+            }
+            let g = s.seg.read();
+            let segs = [(s.id, &*g)];
+            for h in search::recent_docs(&segs, &search::Filter::default(), now, 600) {
+                let f = g.flags[h.idx as usize];
+                let name = g.name_str(h.idx);
+                let ext = name.rsplit('.').next().unwrap_or("");
+                if f & fl::CLOUD == 0 && crate::content::editor::has_field(ext) && !name.starts_with("~$") {
+                    items.push((g.path_of(h.idx), g.mtime[h.idx as usize]));
+                }
+            }
+        }
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        let quit = || self.quitting.load(Ordering::Relaxed) || self.auto_pause.load(Ordering::Relaxed) == 1;
+        let n = self.editors.fill(&items, 300, &quit);
+        if n > 0 || tick % 10 == 0 {
+            self.refresh_my_names();
+        }
+        if n > 0 {
+            self.bump();
+            self.repaint();
+        }
+        if tick % 120 == 0 {
+            self.editors.prune(now);
+        }
+        n
+    }
+
     /// 창을 숨긴 지 `after` 초 → 검색 띠를 버리고 메모리 반납 (다시 열면 바로 다시 만듦)
     fn maybe_trim(&self, after: u64) {
         let hidden = !self.visible.load(Ordering::Relaxed);
@@ -1121,6 +1266,7 @@ impl Engine {
     }
 
     pub fn save_all(&self) {
+        self.editors.save();
         for s in self.slots.read().iter() {
             if s.dirty.load(Ordering::Relaxed) && matches!(s.state(), SlotState::Ready | SlotState::Verifying) {
                 self.save_slot(s);
@@ -1739,7 +1885,34 @@ impl Engine {
                     res.gens[*id as usize] = g.gen;
                 }
                 if q.is_empty() {
-                    res.hits = search::recent_docs(&segs, &req.filter, now, 300);
+                    res.hits = search::recent_docs(&segs, &req.filter, now, 600);
+                    // 내가 고친 것·다른 사람이 고친 것을 각각 보일지 (기본: 내 것만 — 검색 결과에는 늘 나옴)
+                    let (show_mine, show_others) = {
+                        let st = self.settings.read();
+                        (st.recent_mine, st.recent_others)
+                    };
+                    if !(show_mine && show_others) {
+                        let names = self.my_names.read().clone();
+                        let kinds: HashMap<u16, DriveKind> =
+                            self.slots.read().iter().map(|s| (s.id, s.cfg.read().kind)).collect();
+                        let (mut hm, mut ho) = (0, 0);
+                        res.hits.retain(|h| {
+                            let Some((_, seg)) = segs.iter().find(|(i, _)| *i == h.slot) else { return show_mine };
+                            let mine = self.is_mine(seg, h.idx, kinds.get(&h.slot).copied().unwrap_or_default(), &names);
+                            let keep = if mine { show_mine } else { show_others };
+                            if !keep {
+                                if mine {
+                                    hm += 1;
+                                } else {
+                                    ho += 1;
+                                }
+                            }
+                            keep
+                        });
+                        res.hidden_mine = hm;
+                        res.hidden_others = ho;
+                    }
+                    res.hits.truncate(300);
                     res.recent = true;
                     res.content_done = true;
                     prev = None;
@@ -2006,6 +2179,40 @@ mod tests {
         assert_eq!(eng.query_sync("seed lab", true, false).hits.len(), 1);
         eng.set_visible(true);
         assert!(wait(&|| eng.fold_bytes() > 0), "다시 열면 다시 만듦");
+        // 최근에 고친 문서: 문서에 적힌 '마지막으로 저장한 사람'으로 내 것·남의 것 가리기
+        let mkdocx = |name: &str, who: &str| {
+            use std::io::Write;
+            let f = std::fs::File::create(docs.join(name)).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("docProps/core.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            write!(z, "<cp:coreProperties xmlns:cp=\"c\"><cp:lastModifiedBy>{who}</cp:lastModifiedBy></cp:coreProperties>").unwrap();
+            z.finish().unwrap();
+        };
+        mkdocx("내가 고친 보고서.docx", "창용");
+        mkdocx("남이 고친 보고서.docx", "김선미");
+        assert!(wait(&|| eng.query_sync("고친 보고서", true, false).hits.len() == 2), "문서 이름 색인");
+        eng.update_settings(|s| s.my_names = vec!["창용".into()]);
+        assert!(eng.editor_pass(1) >= 2);
+        assert!(eng.is_my_name(" 창용 ") && !eng.is_my_name("김선미"));
+        let mine = |n: &str| {
+            let s = eng.slots.read()[0].clone();
+            let g = s.seg.read();
+            let i = g.lookup(&docs.join(n).to_string_lossy()).unwrap();
+            let kind = s.cfg.read().kind;
+            let names = eng.my_names.read().clone();
+            eng.is_mine(&g, i, kind, &names)
+        };
+        assert!(mine("내가 고친 보고서.docx"));
+        assert!(!mine("남이 고친 보고서.docx"));
+        assert!(mine("SEED LAB 운영계획.txt"), "기록이 없는 내 PC 문서는 내 것");
+        assert_eq!(eng.editor_pass(2), 0, "바뀐 것이 없으면 다시 읽지 않음");
+        // 이름을 빼면 내 것이 아님
+        eng.update_settings(|s| s.my_names.clear());
+        eng.refresh_my_names();
+        let has_system = !eng.editors.system().is_empty();
+        if !has_system {
+            assert!(mine("남이 고친 보고서.docx"), "내 이름을 하나도 모르면 가리지 않음");
+        }
         // 깃털 캡처 공용 색인 → 내용 색인 (저장 폴더 설정·판독 차례와 상관없이 그림 글자로 찾음)
         let cap = docs.join("캡처 2026-12-08.png");
         std::fs::write(&cap, vec![0u8; 9000]).unwrap(); // 판독 대상 크기(20KB)보다 작음 → 깃털파인더가 스스로 읽지 않음

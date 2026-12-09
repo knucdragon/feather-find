@@ -298,6 +298,40 @@ pub fn copy_files(paths: &[String]) -> bool {
     }
 }
 
+/// 현재 사용자 레지스트리의 글자 값
+#[cfg(windows)]
+pub fn reg_string_hkcu(key: &str, val: &str) -> Option<String> {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let k = wide(key);
+        let v = wide(val);
+        let mut buf = vec![0u16; 512];
+        let mut size: u32 = (buf.len() * 2) as u32;
+        let r = RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size);
+        if r != 0 {
+            return None;
+        }
+        let n = (size as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// 윈도에 표시되는 내 이름 (회사 계정이면 '홍길동' 같은 이름)
+#[cfg(windows)]
+pub fn user_display_name() -> Option<String> {
+    unsafe {
+        use windows_sys::Win32::Security::Authentication::Identity::{GetUserNameExW, NameDisplay};
+        let mut buf = vec![0u16; 256];
+        let mut n: u32 = buf.len() as u32;
+        if !GetUserNameExW(NameDisplay, buf.as_mut_ptr(), &mut n) {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
 /// 윈도가 어두운 테마인가
 pub fn system_dark() -> bool {
     #[cfg(windows)]

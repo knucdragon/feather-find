@@ -181,7 +181,7 @@ fn strip_html(s: &str) -> String {
     out
 }
 
-fn entity(name: &str) -> Option<char> {
+pub(crate) fn entity(name: &str) -> Option<char> {
     match name {
         "amp" => Some('&'),
         "lt" => Some('<'),
@@ -300,7 +300,7 @@ fn strip_rtf(s: &str) -> String {
 
 // ───────────── ZIP + XML (오피스·한글 HWPX·ODF) ─────────────
 
-fn open_zip(path: &Path) -> Result<zip::ZipArchive<BufReader<std::fs::File>>, String> {
+pub(crate) fn open_zip(path: &Path) -> Result<zip::ZipArchive<BufReader<std::fs::File>>, String> {
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     zip::ZipArchive::new(BufReader::new(f)).map_err(|e| format!("ZIP 아님: {e}"))
 }

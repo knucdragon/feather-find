@@ -1,6 +1,6 @@
 [package]
 name = "feather-find"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "깃털파인더 — 가볍고 빠른 파일·문서 내용 검색"
 build = "build.rs"
@@ -42,7 +42,7 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
 # 그림 글자 판독(윈도 내장 OCR)·PDF 쪽 그리기(윈도 내장)에만 씀
 windows = { version = "0.101", default-features = false, features = ["std", "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "Data_Pdf"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_System_Com", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_NetworkManagement_WNet", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Console", "Win32_UI_Shell_Common", "Win32_System_JobObjects", "Win32_System_Diagnostics_Debug", "Win32_System_Time", "Win32_System_RemoteDesktop", "Win32_System_ProcessStatus", "Win32_System_Power"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Pipes", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_System_Com", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_NetworkManagement_WNet", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Console", "Win32_UI_Shell_Common", "Win32_System_JobObjects", "Win32_System_Diagnostics_Debug", "Win32_System_Time", "Win32_System_RemoteDesktop", "Win32_System_ProcessStatus", "Win32_System_Power", "Win32_Security_Authentication_Identity"] }
 
 [profile.release]
 opt-level = 3

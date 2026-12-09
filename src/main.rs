@@ -5,6 +5,7 @@ mod content;
 mod engine;
 mod fold;
 mod usage;
+mod editors;
 mod index;
 mod ntfs;
 mod pipe;

@@ -22,13 +22,15 @@ pub struct PeekData {
     pub passages: Vec<(String, Vec<(usize, usize)>)>,
     /// 검색어가 안 나올 때 본문 첫머리
     pub head: String,
+    /// 마지막으로 저장한 사람 (한글·오피스 문서)
+    pub editor: Option<String>,
 }
 
 type Key = (String, String);
 
 struct Queue {
     /// 최근 부탁이 맨 뒤 (뒤에서부터 읽음)
-    jobs: Mutex<Vec<(Key, Vec<String>)>>,
+    jobs: Mutex<Vec<(Key, Vec<String>, bool)>>,
     cv: Condvar,
 }
 
@@ -50,7 +52,7 @@ impl Peek {
                 .spawn(move || {
                     let mut conn: Option<rusqlite::Connection> = None;
                     loop {
-                        let (key, terms) = {
+                        let (key, terms, meta) = {
                             let mut j = q.jobs.lock();
                             while j.is_empty() {
                                 q.cv.wait(&mut j);
@@ -67,7 +69,11 @@ impl Peek {
                                 let _ = c.busy_timeout(std::time::Duration::from_millis(500));
                             }
                         }
-                        let data = conn.as_ref().map(|c| load(c, &key.0, &terms)).unwrap_or_default();
+                        let mut data = conn.as_ref().map(|c| load(c, &key.0, &terms)).unwrap_or_default();
+                        // 고친 사람: 머리 정보만 (클라우드 전용 파일은 내려받게 되므로 읽지 않음)
+                        if meta {
+                            data.editor = crate::content::editor::last_saved_by(std::path::Path::new(&key.0));
+                        }
                         done.lock().push((key, data));
                         repaint();
                     }
@@ -77,8 +83,8 @@ impl Peek {
         Peek { cache: HashMap::new(), q, done }
     }
 
-    /// 읽어 둔 것 (아직이면 None — 부탁해 둠)
-    pub fn get(&mut self, path: &str, terms: &[String]) -> Option<PeekData> {
+    /// 읽어 둔 것 (아직이면 None — 부탁해 둠). `meta`: 고친 사람도 읽음
+    pub fn get(&mut self, path: &str, terms: &[String], meta: bool) -> Option<PeekData> {
         for (k, d) in std::mem::take(&mut *self.done.lock()) {
             self.cache.insert(k, Some(d));
         }
@@ -92,11 +98,11 @@ impl Peek {
                 }
                 self.cache.insert(key.clone(), None);
                 let mut j = self.q.jobs.lock();
-                j.push((key, terms.to_vec()));
+                j.push((key, terms.to_vec(), meta));
                 // 화면에서 지나간 것은 버림 (다음에 보이면 다시 부탁)
                 if j.len() > 48 {
                     let n = j.len() - 48;
-                    for (k, _) in j.drain(..n) {
+                    for (k, _, _) in j.drain(..n) {
                         self.cache.remove(&k);
                     }
                 }
@@ -127,7 +133,7 @@ fn load(conn: &rusqlite::Connection, path: &str, terms: &[String]) -> PeekData {
     let needles: Vec<Vec<u8>> = terms.iter().map(|t| crate::content::norm_term(t).into_bytes()).filter(|t| !t.is_empty()).collect();
     let (count, passages) = if needles.is_empty() { (0, Vec::new()) } else { crate::content::passages(&text, &needles, MAX_PASSAGES) };
     let head = if passages.is_empty() { head_of(&text) } else { String::new() };
-    PeekData { indexed: true, src, count, passages, head }
+    PeekData { indexed: true, src, count, passages, head, editor: None }
 }
 
 /// 본문 첫머리 (빈 줄·겹친 빈칸은 줄임)

@@ -142,6 +142,8 @@ pub struct App {
     focus_search: bool,
     toast: Option<(String, f64)>,
     folder_input: String,
+    /// 설정: 내 이름 더하기 칸
+    name_input: String,
     exclude_input: String,
     last_live: f64,
     scroll_off: f32,
@@ -213,6 +215,7 @@ impl App {
             focus_search: true,
             toast: None,
             folder_input: String::new(),
+            name_input: String::new(),
             exclude_input: String::new(),
             last_live: 0.0,
             scroll_off: 0.0,
@@ -838,7 +841,11 @@ impl App {
             return;
         }
         let Some(res) = res else { return };
-        if !searching && res.recent && n == 0 {
+        let (show_mine, show_others) = {
+            let st = self.eng.settings.read();
+            (st.recent_mine, st.recent_others)
+        };
+        if !searching && res.recent && n == 0 && res.hidden_others == 0 && res.hidden_mine == 0 && show_mine && !show_others {
             self.home_tips(ui);
             return;
         }
@@ -871,8 +878,73 @@ impl App {
         let mut top = full.top();
         if !searching {
             let g = ui.painter().layout_no_wrap("최근에 고친 문서".into(), theme::title(15.0), p.text);
+            let tw = g.size().x;
             ui.painter().galley(egui::pos2(full.left() + 24.0, top + 14.0), g, p.text);
+            // 내가 고친 것·다른 사람이 고친 것 각각 보이기·숨기기 (검색 결과에는 늘 나옴)
+            let mut x = full.left() + 24.0 + tw + 14.0;
+            let chips = [
+                (
+                    show_mine,
+                    if show_mine { "내가 고친 문서".to_string() } else { format!("내가 고친 문서 {}개 숨김", fmt::num(res.hidden_mine as u64)) },
+                    "내가 고친 문서를 여기 보일지 — 끄면 창을 열어도 목록이 안 보임 (검색하면 나옴)",
+                ),
+                (
+                    show_others,
+                    if show_others || res.hidden_others == 0 {
+                        "다른 사람이 고친 문서".to_string()
+                    } else {
+                        format!("다른 사람이 고친 문서 {}개 숨김", fmt::num(res.hidden_others as u64))
+                    },
+                    "한글·워드·엑셀·파워포인트는 문서에 적힌 '마지막으로 저장한 사람'이 내 이름인지로,\n\
+                     그 기록이 없는 공유 드라이브(MYBOX·네트워크) 문서는 내가 연 적 있는지로 가림\n\
+                     내 이름은 설정 → 화면과 편의에서 고칠 수 있음 · 검색 결과에는 늘 다 나옴",
+                ),
+            ];
+            let galleys: Vec<_> = chips
+                .into_iter()
+                .map(|(on, label, tip)| (on, ui.painter().layout_no_wrap(label, if on { theme::bold(12.5) } else { theme::body(12.5) }, if on { p.accent } else { p.text3 }), tip))
+                .collect();
+            // 제목 옆에 안 들어가면 (미리 보기 창이 있는 좁은 창) 한 줄 아래로
+            let pane_w = if self.preview && full.width() >= PANE_MIN_AREA { self.preview_w.clamp(300.0, (full.width() * 0.5).max(300.0)) } else { 0.0 };
+            let need: f32 = galleys.iter().map(|(_, g, _)| g.size().x + 30.0).sum();
+            let mut cy = top + 12.0;
+            if x + need > full.right() - pane_w - 12.0 {
+                x = full.left() + 24.0;
+                cy = top + 44.0;
+                top += 34.0;
+            }
+            for (k, (on, lg, tip)) in galleys.into_iter().enumerate() {
+                let br = Rect::from_min_size(egui::pos2(x, cy), lg.size() + Vec2::new(22.0, 10.0));
+                let resp = ui.interact(br, ui.scope_id().with(("recent-chip", k)), Sense::click());
+                ui.painter().rect_filled(br, 12, if on { p.accent_soft } else if resp.hovered() { p.hover_strong } else { p.bg_bar });
+                if !on {
+                    ui.painter().rect_stroke(br, 12, Stroke::new(1.0, p.line), StrokeKind::Inside);
+                }
+                ui.painter().galley(br.min + Vec2::new(11.0, 5.0), lg, if on { p.accent } else { p.text3 });
+                if resp.on_hover_text(tip).clicked() {
+                    if k == 0 {
+                        self.eng.update_settings(|s| s.recent_mine = !on);
+                    } else {
+                        self.eng.update_settings(|s| s.recent_others = !on);
+                    }
+                    self.sent = None;
+                }
+                x = br.right() + 8.0;
+            }
             top += 44.0;
+            if n == 0 {
+                let m = if !show_mine && !show_others {
+                    "최근에 고친 문서를 숨겨 둠 — 위 단추를 누르면 다시 보임"
+                } else if !show_mine {
+                    "다른 사람이 최근에 고친 문서가 없어요"
+                } else if show_others {
+                    "최근 30일 동안 고친 문서가 없어요"
+                } else {
+                    "최근에 내가 고친 문서가 없어요 — 위 단추로 다른 사람이 고친 문서도 볼 수 있음"
+                };
+                ui.painter().text(egui::pos2(full.left() + 24.0, top + 20.0), Align2::LEFT_CENTER, m, theme::body(13.0), p.text3);
+                return;
+            }
         }
         let area = Rect::from_min_max(egui::pos2(full.left(), top), full.max);
         // 오른쪽 미리 보기 창 (넓을 때만)
@@ -1049,7 +1121,7 @@ impl App {
         if let Some(cc) = c.as_mut() {
             if cc.snippet.is_empty() {
                 let terms = self.content_terms();
-                if let Some((snip, marks)) = self.peek.get(&cc.path, &terms).and_then(|d| d.passages.into_iter().next()) {
+                if let Some((snip, marks)) = self.peek.get(&cc.path, &terms, false).and_then(|d| d.passages.into_iter().next()) {
                     cc.snippet = snip;
                     cc.marks = marks;
                 }
@@ -1190,6 +1262,11 @@ impl App {
         };
         let Some(row) = self.row(&h) else { return };
         let c = self.content_of(&h).cloned();
+        // 찾은 곳 여러 군데·고친 사람 (뒤에서 읽음) — 이름으로만 찾았으면 본문 첫머리
+        let terms = if recent { Vec::new() } else { self.content_terms() };
+        // 클라우드 드라이브 파일은 읽으면 내려받을 수 있어 고친 사람은 읽지 않음
+        let meta_ok = row.flags & (fl::DIR | fl::CLOUD) == 0 && !row.offline && row.cloud.is_none();
+        let data = self.peek.get(&row.path, &terms, meta_ok);
         let pad = 20.0;
         let x0 = r.left() + pad;
         let w = r.width() - pad * 2.0;
@@ -1267,6 +1344,12 @@ impl App {
         if !is_dir {
             meta.push_str(&format!("  ·  {}", fmt::size(row.size)));
         }
+        // 마지막으로 저장한 사람 (한글·오피스 문서)
+        let who = self.eng.editors.get(&row.path, row.mtime).flatten().or_else(|| data.as_ref().and_then(|d| d.editor.clone()));
+        if let Some(w) = who {
+            let mine = self.eng.is_my_name(&w);
+            meta.push_str(&format!("  ·  마지막 저장 {w}{}", if mine { " (나)" } else { "" }));
+        }
         ui.painter().text(egui::pos2(x0, y), Align2::LEFT_TOP, meta, theme::body(12.5), p.text3);
         y += 26.0;
         ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x0 + w, y)], Stroke::new(1.0, p.line));
@@ -1274,9 +1357,6 @@ impl App {
         if is_dir {
             return;
         }
-        // 찾은 곳 여러 군데 (뒤에서 읽음) — 이름으로만 찾았으면 본문 첫머리
-        let terms = if recent { Vec::new() } else { self.content_terms() };
-        let data = self.peek.get(&row.path, &terms);
         // 그림이면 작은 그림 (판독 글자에 형광펜)
         if thumbs::can_preview(&row.name) {
             let th = (w * 0.75).min((r.bottom() - y) * 0.55).max(80.0);
@@ -1944,6 +2024,88 @@ impl App {
         self.icons = icons;
     }
 
+    /// '최근에 고친 문서'에 다른 사람이 고친 것 보이기 · 내 이름
+    fn recent_names_settings(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let mut rm = self.eng.settings.read().recent_mine;
+        if toggle_row(ui, &p, "'최근에 고친 문서'에 내가 고친 문서 보이기 — 끄면 창을 열어도 목록이 안 보임 (검색 결과에는 늘 나옴)", &mut rm) {
+            self.eng.update_settings(|s| s.recent_mine = rm);
+            self.sent = None;
+        }
+        let mut ro = self.eng.settings.read().recent_others;
+        if toggle_row(ui, &p, "'최근에 고친 문서'에 다른 사람이 고친 문서도 보이기 (검색 결과에는 늘 나옴)", &mut ro) {
+            self.eng.update_settings(|s| s.recent_others = ro);
+            self.sent = None;
+        }
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("내 이름 — 한글·워드·엑셀·파워포인트 문서에 '마지막으로 저장한 사람'으로 적히는 이름. 다른 이름이면 다른 사람이 고친 문서로 봄")
+                .font(theme::body(12.5))
+                .color(p.text3),
+        );
+        let mut changed = false;
+        let list = self.eng.my_names_list();
+        ui.horizontal_wrapped(|ui| {
+            if list.is_empty() {
+                ui.label(egui::RichText::new("아직 모름 — 아래에서 더해 주세요").font(theme::body(12.5)).color(p.text3));
+            }
+            for (n, from) in &list {
+                let tip = match from {
+                    0 => "직접 더한 이름",
+                    1 => "오피스·윈도 사용자 이름",
+                    _ => "내 문서에 가장 많이 적힌 이름 (저절로)",
+                };
+                if chip_button(ui, &p, &format!("{n}  ×"), true).on_hover_text(format!("{tip} · 누르면 뺌")).clicked() {
+                    let (n, from) = (n.clone(), *from);
+                    self.eng.update_settings(|s| {
+                        if from == 0 {
+                            s.my_names.retain(|x| crate::editors::norm(x) != crate::editors::norm(&n));
+                        } else {
+                            s.not_me.push(n.clone());
+                        }
+                    });
+                    changed = true;
+                }
+            }
+            let te = egui::TextEdit::singleline(&mut self.name_input).hint_text("이름 더하기").desired_width(140.0);
+            let r = ui.add(te);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if (chip_button(ui, &p, "더하기", false).clicked() || enter) && !self.name_input.trim().is_empty() {
+                let n = self.name_input.trim().to_string();
+                self.eng.update_settings(|s| {
+                    s.not_me.retain(|x| crate::editors::norm(x) != crate::editors::norm(&n));
+                    if !s.my_names.iter().any(|x| crate::editors::norm(x) == crate::editors::norm(&n)) {
+                        s.my_names.push(n.clone());
+                    }
+                });
+                self.name_input.clear();
+                changed = true;
+            }
+        });
+        // 최근 문서에 적힌 다른 이름 — 누르면 내 이름으로
+        let sugg: Vec<(String, usize)> = self.eng.editors.names_seen().into_iter().filter(|(n, _)| !self.eng.is_my_name(n)).take(8).collect();
+        if !sugg.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("최근 문서에 적힌 이름 (누르면 내 이름으로):").font(theme::body(12.5)).color(p.text3));
+                for (n, c) in &sugg {
+                    if chip_button(ui, &p, &format!("+ {n} ({c})"), false).clicked() {
+                        let n = n.clone();
+                        self.eng.update_settings(|s| {
+                            s.not_me.retain(|x| crate::editors::norm(x) != crate::editors::norm(&n));
+                            s.my_names.push(n.clone());
+                        });
+                        changed = true;
+                    }
+                }
+            });
+        }
+        if changed {
+            self.eng.refresh_my_names();
+            self.sent = None;
+        }
+        ui.add_space(4.0);
+    }
+
     fn section_view(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let mut icons = std::mem::replace(&mut self.icons, Icons::new());
@@ -1972,6 +2134,7 @@ impl App {
             if toggle_row(ui, &p, "오른쪽에 미리 보기 창 — 찾은 곳 여러 군데를 형광펜으로 (Alt+P)", &mut pv) {
                 self.toggle_preview();
             }
+            self.recent_names_settings(ui);
             ui.add_space(4.0);
             let mut sys = self.show_system;
             if toggle_row(ui, &p, "윈도·프로그램·AppData 같은 시스템 파일도 결과에 보이기", &mut sys) {

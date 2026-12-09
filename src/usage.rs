@@ -108,6 +108,15 @@ impl Usage {
         b.names.retain(|_, v| v.0 > 0 || v.1);
     }
 
+    /// 내가 연 적 있는 파일 (깃털파인더로 열었거나 윈도 최근 항목에 있음)
+    pub fn opened_by_me(&self, path: &str, name: &[u8]) -> bool {
+        let b = self.book.read();
+        if b.opened.contains_key(&path.to_lowercase()) {
+            return true;
+        }
+        b.names.get(&lower(name)).map(|v| v.0 > 0).unwrap_or(false)
+    }
+
     /// 관련도 점수 올리기 (결과에 맞는 이름이 있을 때만 경로를 만듦)
     pub fn apply<'a>(&self, hits: &mut [Hit], seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync), now: u32) {
         let b = self.book.read();

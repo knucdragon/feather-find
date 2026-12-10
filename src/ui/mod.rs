@@ -141,6 +141,8 @@ pub struct App {
     rows_seq: u64,
     focus_search: bool,
     toast: Option<(String, f64)>,
+    /// 파일을 끌어 놓은 뒤 — 놓을 때 뗀 단추를 화면이 못 봤으므로 다음 차례에 알려 줌
+    drag_release: Option<egui::Pos2>,
     folder_input: String,
     /// 설정: 내 이름 더하기 칸
     name_input: String,
@@ -216,6 +218,7 @@ impl App {
             toast: None,
             folder_input: String::new(),
             name_input: String::new(),
+            drag_release: None,
             exclude_input: String::new(),
             last_live: 0.0,
             scroll_off: 0.0,
@@ -1059,7 +1062,7 @@ impl App {
         ui.painter().text(
             egui::pos2(c.x, y + 18.0),
             Align2::CENTER_CENTER,
-            "어디서든 Ctrl+Alt+F 로 불러오기 · Enter 열기 · Ctrl+Enter 폴더 열기 · Alt+P 미리 보기 창",
+            "어디서든 Ctrl+Alt+F 로 불러오기 · Enter 열기 · Ctrl+Enter 폴더 열기 · Alt+P 미리 보기 창 · 파일은 끌어서 다른 프로그램에 놓거나 Ctrl+C 로 복사",
             theme::body(12.0),
             p.text3,
         );
@@ -1101,7 +1104,7 @@ impl App {
     fn card(&mut self, ui: &mut Ui, i: usize, h: &Hit, recent: bool) {
         let p = self.pal;
         let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CARD_H), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, CARD_H), Sense::click_and_drag());
         let Some(row) = self.row(h) else {
             return;
         };
@@ -1440,7 +1443,7 @@ impl App {
     fn list_row(&mut self, ui: &mut Ui, i: usize, h: &Hit) {
         let p = self.pal;
         let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click_and_drag());
         let Some(row) = self.row(h) else { return };
         let sel = i == self.sel;
         if sel {
@@ -1501,10 +1504,21 @@ impl App {
         self.row_interact(ui, resp, i, &row);
     }
 
-    fn row_interact(&mut self, _ui: &mut Ui, resp: egui::Response, i: usize, row: &Row) {
+    fn row_interact(&mut self, ui: &mut Ui, resp: egui::Response, i: usize, row: &Row) {
         if resp.clicked() {
             self.sel = i;
             self.list_focus = true;
+        }
+        // 끌어서 다른 프로그램(탐색기·메일·클로드 등)에 놓기 — 파일 복사로
+        if resp.drag_started_by(egui::PointerButton::Primary) && !row.offline {
+            self.sel = i;
+            self.list_focus = true;
+            let at = ui.ctx().pointer_latest_pos().unwrap_or(resp.rect.center());
+            if crate::platform::drag_files(std::slice::from_ref(&row.path)) {
+                self.eng.usage.note_open(&row.path, now_secs() as u32);
+            }
+            self.drag_release = Some(at);
+            ui.ctx().request_repaint();
         }
         if resp.double_clicked() {
             self.sel = i;
@@ -2233,6 +2247,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// 파일을 끌어 놓는 동안 윈도가 마우스를 가져가 단추 뗌이 화면에 오지 않음 → 뗀 것으로 알려 줌
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(pos) = self.drag_release.take() {
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         {

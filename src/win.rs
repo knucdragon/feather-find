@@ -36,6 +36,11 @@ fn existing_tray() -> HWND {
     unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) }
 }
 
+/// 깃털파인더 창 (없으면 null)
+pub fn main_hwnd() -> HWND {
+    MAIN.load(Ordering::SeqCst) as HWND
+}
+
 /// 클립보드 주인으로 쓸 창 (없으면 null)
 pub fn owner_hwnd() -> HWND {
     let t = TRAY.load(Ordering::SeqCst);

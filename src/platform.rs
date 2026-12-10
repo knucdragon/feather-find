@@ -245,6 +245,62 @@ pub fn copy_text(s: &str) -> bool {
     }
 }
 
+/// 파일을 끌어 다른 프로그램(탐색기·메일·클로드 등)에 놓기 — 놓을 때까지 기다림.
+/// 복사·바로 가기만 허용 (원본이 옮겨지지 않게). 놓았으면 true
+pub fn drag_files(paths: &[String]) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::core::GUID;
+        use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize, DROPEFFECT_COPY, DROPEFFECT_LINK};
+        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHCreateDataObject, SHDoDragDrop};
+        if paths.is_empty() {
+            return false;
+        }
+        // 화면 스레드는 보통 이미 OLE 준비됨 (아니면 여기서 — 끝나면 짝 맞춰 풂)
+        let ole = OleInitialize(std::ptr::null()) >= 0;
+        let pidls: Vec<_> = paths.iter().map(|p| ILCreateFromPathW(wide(p).as_ptr())).filter(|p| !p.is_null()).collect();
+        if pidls.is_empty() {
+            if ole {
+                OleUninitialize();
+            }
+            return false;
+        }
+        // IDataObject {0000010e-0000-0000-C000-000000000046}
+        const IID_IDATAOBJECT: GUID = GUID { data1: 0x0000_010e, data2: 0, data3: 0, data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+        let mut obj: *mut core::ffi::c_void = std::ptr::null_mut();
+        let ptrs: Vec<*const _> = pidls.iter().map(|p| *p as *const _).collect();
+        let hr = SHCreateDataObject(std::ptr::null(), ptrs.len() as u32, ptrs.as_ptr(), std::ptr::null_mut(), &IID_IDATAOBJECT, &mut obj);
+        let mut dropped = false;
+        if hr >= 0 && !obj.is_null() {
+            let mut eff = 0;
+            // 끌기 그림·마우스 모양은 윈도 기본 (드롭 소스 없이)
+            let r = SHDoDragDrop(crate::win::main_hwnd(), obj, std::ptr::null_mut(), DROPEFFECT_COPY | DROPEFFECT_LINK, &mut eff);
+            dropped = r == 0x0004_0100 /* DRAGDROP_S_DROP */ && eff != 0;
+            // IUnknown::Release
+            #[repr(C)]
+            struct Vtbl {
+                _qi: usize,
+                _add_ref: usize,
+                release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+            }
+            let vt = *(obj as *const *const Vtbl);
+            ((*vt).release)(obj);
+        }
+        for p in pidls {
+            ILFree(p);
+        }
+        if ole {
+            OleUninitialize();
+        }
+        dropped
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        false
+    }
+}
+
 /// 클립보드에 파일 (탐색기·메일에 붙여넣기 하면 파일이 복사됨)
 pub fn copy_files(paths: &[String]) -> bool {
     #[cfg(windows)]

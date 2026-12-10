@@ -5,7 +5,7 @@ use crate::content::{self, ocr, src, ContentHit, Store};
 use crate::index::{fl, now_secs, RawEntry, Segment, NONE};
 use crate::query::{ext_of, Query};
 use crate::scan::{self, DriveKind, ScanProgress};
-use crate::search::{self, Filter, Hit, SortBy, M_CONTENT, M_NAME};
+use crate::search::{self, DirOrder, Filter, Hit, SortBy, M_CONTENT, M_NAME};
 use crate::settings::{RootCfg, Settings};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -95,6 +95,8 @@ pub struct SearchReq {
     pub phrase: bool,
     pub filter: Filter,
     pub sort: SortBy,
+    /// 폴더·파일 차례
+    pub dirs: DirOrder,
     pub content: bool,
 }
 
@@ -119,6 +121,7 @@ pub struct SearchRes {
     /// 검색어 없이 보여 주는 최근 문서
     pub recent: bool,
     pub sort: SortBy,
+    pub dirs: DirOrder,
     pub filter: Filter,
     pub phrase: bool,
     /// '최근에 고친 문서'에서 숨긴 수 (내가 고친 것, 다른 사람이 고친 것)
@@ -1873,6 +1876,7 @@ impl Engine {
                 seq: req.seq,
                 text: req.text.clone(),
                 sort: req.sort,
+                dirs: req.dirs,
                 filter: eff.clone(),
                 changes,
                 phrase: req.phrase,
@@ -1934,7 +1938,7 @@ impl Engine {
                     }
                     // 결과가 많으면 위쪽만 먼저 줄 세워 바로 보여 주고, 다 줄 세운 것은 이어서
                     if res.hits.len() > 6000 && req.sort != SortBy::Path {
-                        search::sort_top(&mut res.hits, req.sort, &lookup, 1500);
+                        search::sort_top(&mut res.hits, req.sort, req.dirs, &lookup, 1500);
                         let mut early = res.clone();
                         early.ms = t0.elapsed().as_secs_f32() * 1000.0;
                         early.content_done = !(req.content && !q.content_terms.is_empty());
@@ -1943,7 +1947,7 @@ impl Engine {
                             continue;
                         }
                     }
-                    search::sort_hits(&mut res.hits, req.sort, &lookup);
+                    search::sort_hits(&mut res.hits, req.sort, req.dirs, &lookup);
                 }
             }
             res.ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -2013,7 +2017,7 @@ impl Engine {
             res.name_count = res.hits.len();
             let lookup = |id: u16| segs.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
             self.usage.apply(&mut res.hits, &lookup, now);
-            search::sort_hits(&mut res.hits, SortBy::Relevance, &lookup);
+            search::sort_hits(&mut res.hits, SortBy::Relevance, DirOrder::Mixed, &lookup);
         }
         if content && !q.content_terms.is_empty() {
             let cancel = AtomicBool::new(false);
@@ -2104,7 +2108,7 @@ impl Engine {
             self.usage.apply(&mut fresh, &lookup, now);
         }
         res.hits.extend(fresh);
-        search::sort_hits(&mut res.hits, res.sort, &lookup);
+        search::sort_hits(&mut res.hits, res.sort, res.dirs, &lookup);
         let _ = M_NAME;
     }
 

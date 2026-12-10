@@ -63,7 +63,7 @@ pub fn run(args: &[String]) -> i32 {
     let names = |q: &str, phrase: bool| -> Vec<String> {
         let q = Query::parse(q, phrase);
         let mut h = search::search_names(&segs, &q, &Filter { show_system: true, ..Default::default() }, 2_000_000_000, None);
-        search::sort_hits(&mut h, SortBy::Relevance, &|_| Some(&*g));
+        search::sort_hits(&mut h, SortBy::Relevance, search::DirOrder::Mixed, &|_| Some(&*g));
         h.iter().map(|x| g.name_str(x.idx).to_string()).collect()
     };
     let a = names("seed lab", true);

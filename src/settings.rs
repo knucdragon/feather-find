@@ -1,7 +1,7 @@
 //! 설정 (JSON, 데이터 폴더의 settings.json)
 
 use crate::scan::DriveKind;
-use crate::search::SortBy;
+use crate::search::{DirOrder, SortBy};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -68,6 +68,8 @@ pub struct Settings {
     #[serde(default)]
     pub ui_rev: u32,
     pub sort: SortBy,
+    /// 폴더·파일 차례 (섞어서·폴더 먼저·파일 먼저)
+    pub dirs: DirOrder,
     pub show_system: bool,
     /// Ctrl+Alt+F 로 불러오기
     pub hotkey: bool,
@@ -108,6 +110,7 @@ impl Default for Settings {
             name_col: 0.45,
             ui_rev: UI_REV,
             sort: SortBy::Relevance,
+            dirs: DirOrder::Mixed,
             show_system: false,
             hotkey: true,
             autostart: true,

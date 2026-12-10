@@ -150,6 +150,39 @@ impl SortBy {
     }
 }
 
+/// 폴더와 파일 차례 — 정렬 기준보다 먼저 봄
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum DirOrder {
+    /// 정렬 기준대로 섞어서
+    #[default]
+    Mixed,
+    DirsFirst,
+    FilesFirst,
+}
+
+impl DirOrder {
+    pub const LIST: [DirOrder; 3] = [DirOrder::Mixed, DirOrder::DirsFirst, DirOrder::FilesFirst];
+    pub fn label(self) -> &'static str {
+        match self {
+            DirOrder::Mixed => "폴더·파일 섞어서",
+            DirOrder::DirsFirst => "폴더 먼저",
+            DirOrder::FilesFirst => "파일 먼저",
+        }
+    }
+}
+
+/// 폴더·파일 묶음 번호 (작을수록 앞)
+fn dir_group<'a>(dirs: DirOrder, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync), h: &Hit) -> u8 {
+    if dirs == DirOrder::Mixed {
+        return 0;
+    }
+    let is_dir = seg_of(h.slot).and_then(|s| s.flags.get(h.idx as usize)).map(|f| f & fl::DIR != 0).unwrap_or(false);
+    match (dirs, is_dir) {
+        (DirOrder::DirsFirst, false) | (DirOrder::FilesFirst, true) => 1,
+        _ => 0,
+    }
+}
+
 const CHUNK: usize = 16 * 1024;
 
 /// 낱말과 상관없는 기본 점수 (종류·위치·최근)
@@ -376,10 +409,14 @@ fn name_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 
 /// 줄 세우기
 /// 줄 세우기 비교 (같으면 항목 번호로 — 늘 같은 차례가 되게)
-fn hit_cmp<'a>(by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync)) -> impl Fn(&Hit, &Hit) -> std::cmp::Ordering + Sync + 'a {
+fn hit_cmp<'a>(by: SortBy, dirs: DirOrder, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync)) -> impl Fn(&Hit, &Hit) -> std::cmp::Ordering + Sync + 'a {
     let mt = move |h: &Hit| seg_of(h.slot).map(|s| s.mtime.get(h.idx as usize).copied().unwrap_or(0)).unwrap_or(0);
     let sz = move |h: &Hit| seg_of(h.slot).map(|s| s.size.get(h.idx as usize).copied().unwrap_or(0)).unwrap_or(0);
     move |a: &Hit, b: &Hit| {
+        let g = dir_group(dirs, seg_of, a).cmp(&dir_group(dirs, seg_of, b));
+        if g != std::cmp::Ordering::Equal {
+            return g;
+        }
         let o = match by {
             SortBy::Relevance | SortBy::Path => b.score.cmp(&a.score).then_with(|| mt(b).cmp(&mt(a))),
             SortBy::Date => mt(b).cmp(&mt(a)),
@@ -395,8 +432,8 @@ fn hit_cmp<'a>(by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Syn
 }
 
 /// 위쪽 `k` 개만 줄 세움 (나머지는 차례 없이 뒤에) — 결과가 많을 때 첫 화면을 먼저 보여 주려고
-pub fn sort_top<'a>(hits: &mut [Hit], by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync), k: usize) {
-    let cmp = hit_cmp(by, seg_of);
+pub fn sort_top<'a>(hits: &mut [Hit], by: SortBy, dirs: DirOrder, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync), k: usize) {
+    let cmp = hit_cmp(by, dirs, seg_of);
     if hits.len() > k {
         hits.select_nth_unstable_by(k, &cmp);
         hits[..k].sort_unstable_by(&cmp);
@@ -405,16 +442,16 @@ pub fn sort_top<'a>(hits: &mut [Hit], by: SortBy, seg_of: &'a (dyn Fn(u16) -> Op
     }
 }
 
-pub fn sort_hits<'a>(hits: &mut Vec<Hit>, by: SortBy, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync)) {
+pub fn sort_hits<'a>(hits: &mut Vec<Hit>, by: SortBy, dirs: DirOrder, seg_of: &'a (dyn Fn(u16) -> Option<&'a Segment> + Sync)) {
     match by {
         SortBy::Relevance | SortBy::Date | SortBy::Size | SortBy::Name => {
-            let cmp = hit_cmp(by, seg_of);
+            let cmp = hit_cmp(by, dirs, seg_of);
             hits.par_sort_unstable_by(&cmp)
         }
         SortBy::Path => {
             // 경로는 계산이 비싸므로 30만 개까지만
             if hits.len() > 300_000 {
-                return sort_hits(hits, SortBy::Name, seg_of);
+                return sort_hits(hits, SortBy::Name, dirs, seg_of);
             }
             let mut keyed: Vec<(Vec<u8>, Hit)> = hits
                 .par_iter()
@@ -430,7 +467,7 @@ pub fn sort_hits<'a>(hits: &mut Vec<Hit>, by: SortBy, seg_of: &'a (dyn Fn(u16) -
                     },
                 )
                 .collect();
-            keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            keyed.par_sort_unstable_by(|a, b| dir_group(dirs, seg_of, &a.1).cmp(&dir_group(dirs, seg_of, &b.1)).then_with(|| a.0.cmp(&b.0)));
             *hits = keyed.into_iter().map(|x| x.1).collect();
         }
     }
@@ -461,7 +498,7 @@ mod tests {
         // 시스템 영역은 기본으로 숨김
         assert!(hits.iter().all(|h| h.idx != c));
         let mut hits = hits;
-        sort_hits(&mut hits, SortBy::Relevance, &|_| Some(&s));
+        sort_hits(&mut hits, SortBy::Relevance, DirOrder::Mixed, &|_| Some(&s));
         assert_eq!(hits[0].idx, a);
         let _ = b;
         let f = Filter { show_system: true, ..Default::default() };
@@ -597,14 +634,42 @@ mod tests {
         let segs = [(0u16, &s)];
         assert_eq!(ids(&all_banded), ids(&search_names(&segs, &q, &fa, 1000, None)));
         for by in [SortBy::Relevance, SortBy::Date, SortBy::Size, SortBy::Name] {
-            let mut full = banded.clone();
-            sort_hits(&mut full, by, &|_| Some(&s));
-            let mut top = banded.clone();
-            sort_top(&mut top, by, &|_| Some(&s), 100);
-            let a: Vec<(u32, i32)> = full[..100].iter().map(|h| (h.idx, h.score)).collect();
-            let b: Vec<(u32, i32)> = top[..100].iter().map(|h| (h.idx, h.score)).collect();
-            assert_eq!(a, b, "{by:?}");
+            for order in DirOrder::LIST {
+                let mut full = banded.clone();
+                sort_hits(&mut full, by, order, &|_| Some(&s));
+                let mut top = banded.clone();
+                sort_top(&mut top, by, order, &|_| Some(&s), 100);
+                let a: Vec<(u32, i32)> = full[..100].iter().map(|h| (h.idx, h.score)).collect();
+                let b: Vec<(u32, i32)> = top[..100].iter().map(|h| (h.idx, h.score)).collect();
+                assert_eq!(a, b, "{by:?} {order:?}");
+            }
         }
+    }
+
+    #[test]
+    fn folders_first_or_last() {
+        let mut s = Segment::new(if cfg!(windows) { "C:\\" } else { "/" });
+        let root = s.add(0, &e("자료", true, 100));
+        // 폴더가 더 최근에 바뀜 (안의 파일이 바뀌면 폴더 시각도 바뀜)
+        let d_new = s.add(root, &e("보고서 묶음", true, 900));
+        let f_mid = s.add(root, &RawEntry { name: "보고서 최종.hwp".into(), flags: 0, size: 5000, mtime: 800 });
+        let d_old = s.add(root, &e("보고서 옛날", true, 300));
+        let f_old = s.add(root, &RawEntry { name: "보고서 초안.hwp".into(), flags: 0, size: 9000, mtime: 200 });
+        let segs = [(0u16, &s)];
+        let hits = search_names(&segs, &Query::parse("보고서", false), &Filter::default(), 1000, None);
+        let order = |by: SortBy, dirs: DirOrder| -> Vec<u32> {
+            let mut h = hits.clone();
+            sort_hits(&mut h, by, dirs, &|_| Some(&s));
+            h.iter().map(|x| x.idx).collect()
+        };
+        assert_eq!(order(SortBy::Date, DirOrder::Mixed), vec![d_new, f_mid, d_old, f_old]);
+        assert_eq!(order(SortBy::Date, DirOrder::DirsFirst), vec![d_new, d_old, f_mid, f_old]);
+        assert_eq!(order(SortBy::Date, DirOrder::FilesFirst), vec![f_mid, f_old, d_new, d_old]);
+        assert_eq!(order(SortBy::Size, DirOrder::FilesFirst)[..2], [f_old, f_mid]);
+        let p = order(SortBy::Path, DirOrder::FilesFirst);
+        assert!(p[..2].contains(&f_mid) && p[..2].contains(&f_old));
+        let p = order(SortBy::Path, DirOrder::DirsFirst);
+        assert!(p[..2].contains(&d_new) && p[..2].contains(&d_old));
     }
 
     #[test]
@@ -654,7 +719,7 @@ mod tests {
                 let t = std::time::Instant::now();
                 let mut h = search_names(&segs, &q, &Filter::default(), 2_000_000, None);
                 let t1 = t.elapsed();
-                sort_hits(&mut h, SortBy::Relevance, &|_| Some(&s));
+                sort_hits(&mut h, SortBy::Relevance, DirOrder::Mixed, &|_| Some(&s));
                 println!("[띠 없이] {qs:>20}: {:>7}개, 찾기 {:?}, 정렬 포함 {:?}", h.len(), t1, t.elapsed());
                 let mut ids: Vec<u32> = h.iter().map(|x| x.idx).collect();
                 ids.sort_unstable();
@@ -672,7 +737,7 @@ mod tests {
                 let t = std::time::Instant::now();
                 let mut h = search_names(&segs, &q, &Filter::default(), 2_000_000, None);
                 let t1 = t.elapsed();
-                sort_hits(&mut h, SortBy::Relevance, &|_| Some(&s));
+                sort_hits(&mut h, SortBy::Relevance, DirOrder::Mixed, &|_| Some(&s));
                 if round == 1 {
                     println!("[띠 SIMD] {qs:>20}: {:>7}개, 찾기 {:?}, 정렬 포함 {:?}", h.len(), t1, t.elapsed());
                 }

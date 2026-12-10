@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "feather-find"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "cfb",
  "crossbeam-channel",

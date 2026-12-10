@@ -1,6 +1,6 @@
 [package]
 name = "feather-find"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 description = "깃털파인더 — 가볍고 빠른 파일·문서 내용 검색"
 build = "build.rs"

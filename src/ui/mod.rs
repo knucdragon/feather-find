@@ -12,7 +12,7 @@ use crate::engine::{Engine, SearchReq, SearchRes, Slot, SlotState};
 use crate::index::{fl, now_secs};
 use crate::query::{Query, TermKind};
 use crate::scan::DriveKind;
-use crate::search::{Filter, Hit, SortBy, M_CONTENT, M_NAME};
+use crate::search::{DirOrder, Filter, Hit, SortBy, M_CONTENT, M_NAME};
 use crate::settings::{Theme, ViewMode};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, CornerRadius, Frame, Key, Margin, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -70,7 +70,7 @@ struct Row {
 pub struct App {
     eng: Arc<Engine>,
     query: String,
-    sent: Option<(String, Filter, SortBy, bool, bool, u64)>,
+    sent: Option<(String, Filter, SortBy, DirOrder, bool, bool, u64)>,
     seq: u64,
     tab: Tab,
     /// 종류·확장자·크기·수정한 날짜 조건
@@ -81,6 +81,8 @@ pub struct App {
     cond_open: bool,
     place: Option<u16>,
     sort: SortBy,
+    /// 폴더·파일 차례
+    dirs: DirOrder,
     view: ViewMode,
     /// 오른쪽 미리 보기 창 (Alt+P)
     preview: bool,
@@ -164,6 +166,7 @@ impl App {
             cond_open: false,
             place: None,
             sort: st.sort,
+            dirs: st.dirs,
             view: st.view,
             preview: st.preview,
             preview_w: st.preview_w,
@@ -228,8 +231,8 @@ impl App {
     fn maybe_search(&mut self, now_t: f64) {
         let f = self.filter();
         let changes = self.eng.changes.load(Ordering::Relaxed);
-        let key = (self.query.clone(), f.clone(), self.sort, self.content_on, self.phrase);
-        let same = |s: &(String, Filter, SortBy, bool, bool, u64)| s.0 == key.0 && s.1 == key.1 && s.2 == key.2 && s.3 == key.3 && s.4 == key.4;
+        let key = (self.query.clone(), f.clone(), self.sort, self.dirs, self.content_on, self.phrase);
+        let same = |s: &(String, Filter, SortBy, DirOrder, bool, bool, u64)| s.0 == key.0 && s.1 == key.1 && s.2 == key.2 && s.3 == key.3 && s.4 == key.4 && s.5 == key.5;
         let mut need = match &self.sent {
             Some(s) => !same(s),
             None => true,
@@ -237,7 +240,7 @@ impl App {
         // 색인이 바뀌면 2.5초에 한 번까지 결과를 새로 (새로 생긴 파일이 곧 보임)
         if !need && self.is_search() {
             if let Some(s) = &self.sent {
-                if s.5 != changes && now_t - self.last_live > 2.5 {
+                if s.6 != changes && now_t - self.last_live > 2.5 {
                     need = true;
                 }
             }
@@ -254,8 +257,8 @@ impl App {
             let text_changed = self.sent.as_ref().map(|s| !same(s)).unwrap_or(true);
             self.seq += 1;
             self.last_live = now_t;
-            self.eng.submit(SearchReq { seq: self.seq, text: key.0.clone(), phrase: key.4, filter: key.1.clone(), sort: key.2, content: key.3 });
-            self.sent = Some((key.0, key.1, key.2, key.3, key.4, changes));
+            self.eng.submit(SearchReq { seq: self.seq, text: key.0.clone(), phrase: key.5, filter: key.1.clone(), sort: key.2, dirs: key.3, content: key.4 });
+            self.sent = Some((key.0, key.1, key.2, key.3, key.4, key.5, changes));
             // 색인이 바뀌었을 수 있음 — 미리 보기 글은 다시 읽음
             self.peek.forget();
             if text_changed {
@@ -653,12 +656,22 @@ impl App {
         }
         rx -= 8.0;
         // 정렬·위치·기간·종류 (오른쪽부터)
-        let sort_label = self.sort.label().to_string();
+        let sort_label = match self.dirs {
+            DirOrder::Mixed => self.sort.label().to_string(),
+            d => format!("{} · {}", self.sort.label(), d.label()),
+        };
         rx = self.dropdown(ui, rx, cy, "sort", &sort_label, |app, ui| {
             for s in SortBy::LIST {
                 if menu_item(ui, &app.pal, s.label(), app.sort == s) {
                     app.sort = s;
                     app.eng.update_settings(|st| st.sort = s);
+                }
+            }
+            menu_heading(ui, &app.pal, "폴더와 파일");
+            for d in DirOrder::LIST {
+                if menu_item(ui, &app.pal, d.label(), app.dirs == d) {
+                    app.dirs = d;
+                    app.eng.update_settings(|st| st.dirs = d);
                 }
             }
         });
@@ -710,9 +723,9 @@ impl App {
         let mut chosen = false;
         egui::Popup::menu(&resp).gap(6.0).show(|ui| {
             ui.set_min_width(170.0);
-            let before = (self.place, self.sort, self.phrase);
+            let before = (self.place, self.sort, self.dirs, self.phrase);
             body(self, ui);
-            if before != (self.place, self.sort, self.phrase) {
+            if before != (self.place, self.sort, self.dirs, self.phrase) {
                 chosen = true;
             }
         });
@@ -2480,12 +2493,27 @@ fn toggle_row(ui: &mut Ui, p: &Pal, label: &str, v: &mut bool) -> bool {
     false
 }
 
+/// 고르기 창의 한 줄 자리 — 창 너비는 가장 긴 줄에 맞춤 (지난 화면에서 잰 값을 기억)
+fn menu_row(ui: &mut Ui, need: f32, h: f32, sense: Sense) -> (Rect, egui::Response) {
+    let key = ui.scope_id().with("menu-w");
+    let w = ui.data_mut(|d| {
+        let e = d.get_temp_mut_or(key, 0.0f32);
+        if need > *e {
+            *e = need;
+        }
+        *e
+    });
+    ui.allocate_exact_size(Vec2::new(w.max(170.0), h), sense)
+}
+
 fn menu_item(ui: &mut Ui, p: &Pal, label: &str, checked: bool) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(170.0), 30.0), Sense::click());
+    let font = if checked { theme::bold(13.5) } else { theme::body(13.5) };
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, if checked { p.accent } else { p.text });
+    let (r, resp) = menu_row(ui, g.size().x + 56.0, 30.0, Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 6, p.hover_strong);
     }
-    ui.painter().text(egui::pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, if checked { theme::bold(13.5) } else { theme::body(13.5) }, if checked { p.accent } else { p.text });
+    ui.painter().galley(egui::pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, p.text);
     if checked {
         let c = egui::pos2(r.right() - 14.0, r.center().y);
         ui.painter().line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5)], Stroke::new(1.8, p.accent));
@@ -2496,6 +2524,14 @@ fn menu_item(ui: &mut Ui, p: &Pal, label: &str, checked: bool) -> bool {
         return true;
     }
     false
+}
+
+/// 고르기 창 안의 작은 제목 (위에 가는 줄)
+fn menu_heading(ui: &mut Ui, p: &Pal, label: &str) {
+    let g = ui.painter().layout_no_wrap(label.to_string(), theme::bold(12.0), p.text3);
+    let (r, _) = menu_row(ui, g.size().x + 24.0, 30.0, Sense::hover());
+    ui.painter().line_segment([egui::pos2(r.left() + 6.0, r.top() + 5.0), egui::pos2(r.right() - 6.0, r.top() + 5.0)], Stroke::new(1.0, p.line));
+    ui.painter().galley(egui::pos2(r.left() + 10.0, r.center().y + 4.0 - g.size().y / 2.0), g, p.text3);
 }
 
 fn chip_button(ui: &mut Ui, p: &Pal, label: &str, on: bool) -> egui::Response {

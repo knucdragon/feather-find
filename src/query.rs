@@ -6,7 +6,8 @@
 //! - 초성 (`ㅅㅇㄱㅎ` → 사업계획서), 초성과 글자 섞기 (`ㅅ업`)
 //! - 와일드카드는 이름 전체 (`*.pdf`, `보고서_??.hwp`)
 //! - `\` 또는 `/` 가 들어가면 경로에서 찾음 (`문서\계약`)
-//! - `ext:pdf;hwp` 또는 `확장자:pdf` 로 확장자 거르기
+//! - `ext:pdf;hwp` 또는 `확장자:pdf` 로 확장자 거르기, `-ext:tmp` 는 빼기
+//! - `size:>10mb` `크기:1mb~10mb` 로 크기, `date:2026.1.1~3.31` `날짜:지난달` 로 수정한 날짜 (cond.rs)
 
 use memchr::memmem;
 
@@ -221,6 +222,12 @@ pub struct Query {
     pub terms: Vec<Term>,
     /// 확장자 거르기 (소문자, 점 없음)
     pub exts: Vec<String>,
+    /// 뺄 확장자
+    pub not_exts: Vec<String>,
+    /// 크기 (최소, 최대) — 둘 다 포함
+    pub size: Option<(u64, u64)>,
+    /// 수정한 날짜 (이 시각부터, 이 시각 전까지) — 0이면 그쪽 끝 없음
+    pub date: Option<(u32, u32)>,
     /// 내용 검색에 쓸 낱말·구절 (빼기·와일드카드·초성 제외)
     pub content_terms: Vec<String>,
     /// 띄어 쓴 그대로 찾기
@@ -231,9 +238,13 @@ impl Query {
     /// `phrase` 가 참이면 띄어 쓴 낱말들을 붙은 한 구절로 찾음 (기본)
     pub fn parse(raw: &str, phrase: bool) -> Query {
         let mut terms = Vec::new();
-        let mut exts = Vec::new();
+        let mut exts: Vec<String> = Vec::new();
+        let mut not_exts: Vec<String> = Vec::new();
+        let mut size: Option<(u64, u64)> = None;
+        let mut date: Option<(u32, u32)> = None;
         let mut content_terms = Vec::new();
         let mut parts: Vec<String> = Vec::new();
+        let now = crate::index::now_secs();
         for (tok, quoted) in tokenize(raw) {
             if tok.is_empty() {
                 continue;
@@ -244,17 +255,40 @@ impl Query {
                 (false, tok.as_str())
             };
             if !quoted {
-                let lb = body.to_lowercase();
-                let ext_val = lb
-                    .strip_prefix("ext:")
-                    .or_else(|| lb.strip_prefix("확장자:"))
-                    .or_else(|| lb.strip_prefix("type:"));
-                if let Some(v) = ext_val {
-                    for e in v.split([';', ',', '|']) {
-                        let e = e.trim().trim_start_matches("*.").trim_start_matches('.');
-                        if !e.is_empty() {
-                            exts.push(e.to_string());
+                if let Some((op, v)) = cond_op(body) {
+                    // 조건 — 값이 아직 덜 쓰였거나 틀리면 낱말로도 안 씀 (치는 도중 결과가 비지 않게)
+                    match op {
+                        CondOp::Ext => {
+                            let (inc, exc) = crate::cond::parse_ext_list(v);
+                            let (inc, exc) = if neg { (exc, inc) } else { (inc, exc) };
+                            for e in inc {
+                                if !exts.contains(&e) {
+                                    exts.push(e);
+                                }
+                            }
+                            for e in exc {
+                                if !not_exts.contains(&e) {
+                                    not_exts.push(e);
+                                }
+                            }
                         }
+                        CondOp::Size if !neg => {
+                            if let Some((lo, hi)) = crate::cond::parse_size_cond(v) {
+                                size = Some(match size {
+                                    Some((a, b)) => (a.max(lo), b.min(hi)),
+                                    None => (lo, hi),
+                                });
+                            }
+                        }
+                        CondOp::Date if !neg => {
+                            if let Some((a, b)) = crate::cond::parse_date_cond(v, now) {
+                                date = Some(match date {
+                                    Some((x, y)) => (x.max(a), min_end(y, b)),
+                                    None => (a, b),
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -287,11 +321,7 @@ impl Query {
             }
             terms.insert(0, Term::new(TermKind::Phrase, false, &joined));
         }
-        Query { raw: raw.to_string(), terms, exts, content_terms, phrase }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.terms.is_empty() && self.exts.is_empty()
+        Query { raw: raw.to_string(), terms, exts, not_exts, size, date, content_terms, phrase }
     }
 
     /// 접은 이름 띠(fold.rs)에서 후보를 고를 무늬 — (무늬, 초성 띠인지). 없으면 전부 훑음
@@ -351,10 +381,37 @@ impl Query {
             }
         }
         // 낱말 모드에서 띄어쓰기가 새로 생기면 새 낱말 — 그래도 좁아지기만 함
-        if !prev.exts.is_empty() && prev.exts != self.exts {
+        if prev.exts != self.exts || prev.not_exts != self.not_exts || prev.size != self.size || prev.date != self.date {
             return false;
         }
         true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CondOp {
+    Ext,
+    Size,
+    Date,
+}
+
+/// `ext:` `size:` `date:` 같은 조건 낱말이면 (종류, 값)
+fn cond_op(body: &str) -> Option<(CondOp, &str)> {
+    let (key, v) = body.split_once(':')?;
+    let op = match key.to_lowercase().as_str() {
+        "ext" | "확장자" | "type" => CondOp::Ext,
+        "size" | "크기" | "용량" => CondOp::Size,
+        "date" | "dm" | "datemodified" | "날짜" | "수정" | "수정일" | "수정한날짜" => CondOp::Date,
+        _ => return None,
+    };
+    Some((op, v))
+}
+
+/// '이 시각 전까지' 둘 중 더 이른 것 (0은 끝 없음)
+fn min_end(a: u32, b: u32) -> u32 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
     }
 }
 
@@ -740,6 +797,32 @@ mod tests {
         assert!(ext_matches(b"a.PDF", &q.exts));
         assert_eq!(kind_of(b"x.hwpx", false), Kind::Doc);
         assert!(is_junk(b"kernel32.dll"));
+    }
+
+    #[test]
+    fn cond_ops() {
+        use crate::cond::MB;
+        let q = Query::parse("보고서 size:>10mb 크기:<100mb -ext:tmp 확장자:hwp,pdf", true);
+        assert_eq!(q.terms.len(), 1);
+        assert_eq!(q.content_terms, vec!["보고서"]);
+        assert_eq!(q.size, Some((10 * MB + 1, 100 * MB - 1)));
+        assert_eq!(q.exts, vec!["hwp", "pdf"]);
+        assert_eq!(q.not_exts, vec!["tmp"]);
+        // 치는 도중(값이 없거나 틀림)에는 조건도 낱말도 아님 — 결과가 비지 않게
+        for raw in ["보고서 size:", "보고서 size:>1x", "보고서 date:", "보고서 날짜:2026.13", "보고서 ext:"] {
+            let q = Query::parse(raw, true);
+            assert_eq!(q.terms.len(), 1, "{raw}");
+            assert!(q.size.is_none() && q.date.is_none() && q.exts.is_empty(), "{raw}");
+        }
+        let q = Query::parse("date:2026.1.1~2026.3.31", false);
+        let (a, b) = q.date.unwrap();
+        assert!(a > 0 && b > a && (b - a) as u64 == 90 * 86_400);
+        assert!(q.terms.is_empty());
+        // 경로·드라이브 글자는 조건이 아님
+        let q = Query::parse("c:\\users 보고", false);
+        assert_eq!(q.terms.len(), 2);
+        // 조건이 바뀌면 이어 치기 안 됨
+        assert!(!Query::parse("보고서 size:>10mb", false).refines(&Query::parse("보고서 size:>1mb", false)));
     }
 
     #[test]

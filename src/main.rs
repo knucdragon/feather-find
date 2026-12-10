@@ -1,6 +1,7 @@
 //! 깃털파인더 — PC 안 파일 이름과 문서 속 글자를 치는 대로 바로 찾는 프로그램 (깃털x)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod cond;
 mod content;
 mod engine;
 mod fold;

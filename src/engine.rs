@@ -1867,11 +1867,13 @@ impl Engine {
             let now = now_secs() as u32;
             let changes = self.changes.load(Ordering::Relaxed);
             let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
+            // 화면에서 고른 조건 + 검색어 안 조건 (ext: size: date:)
+            let eff = req.filter.merged(&q);
             let mut res = SearchRes {
                 seq: req.seq,
                 text: req.text.clone(),
                 sort: req.sort,
-                filter: req.filter.clone(),
+                filter: eff.clone(),
                 changes,
                 phrase: req.phrase,
                 ..Default::default()
@@ -1884,8 +1886,9 @@ impl Engine {
                 for (id, g) in &guards {
                     res.gens[*id as usize] = g.gen;
                 }
-                if q.is_empty() {
-                    res.hits = search::recent_docs(&segs, &req.filter, now, 600);
+                // 검색어도 조건도 없으면 '최근에 고친 문서', 조건만 있으면 조건에 맞는 파일 모두
+                if q.terms.is_empty() && eff.is_plain() {
+                    res.hits = search::recent_docs(&segs, &eff, now, 600);
                     // 내가 고친 것·다른 사람이 고친 것을 각각 보일지 (기본: 내 것만 — 검색 결과에는 늘 나옴)
                     let (show_mine, show_others) = {
                         let st = self.settings.read();
@@ -1918,11 +1921,11 @@ impl Engine {
                     prev = None;
                 } else {
                     let within = match &prev {
-                        Some((pq, pf, pc, ph)) if *pf == req.filter && *pc == changes && q.refines(pq) => Some(ph.as_slice()),
+                        Some((pq, pf, pc, ph)) if *pf == eff && *pc == changes && q.refines(pq) => Some(ph.as_slice()),
                         _ => None,
                     };
-                    let hits = search::search_names(&segs, &q, &req.filter, now, within);
-                    prev = Some((Query::parse(&req.text, req.phrase), req.filter.clone(), changes, hits.clone()));
+                    let hits = search::search_names(&segs, &q, &eff, now, within);
+                    prev = Some((Query::parse(&req.text, req.phrase), eff.clone(), changes, hits.clone()));
                     res.hits = hits;
                     res.name_count = res.hits.len();
                     let lookup = |id: u16| segs.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
@@ -1963,7 +1966,7 @@ impl Engine {
                     chits.extend_from_slice(b);
                     if chits.len() > shown && (shown == 0 || last.elapsed() > Duration::from_millis(120)) {
                         let mut part = res.clone();
-                        self.merge_content(&mut part, chits.clone(), &q, now, &mut where_cache);
+                        self.merge_content(&mut part, chits.clone(), now, &mut where_cache);
                         part.ms = t0.elapsed().as_secs_f32() * 1000.0;
                         self.publish(part);
                         shown = chits.len();
@@ -1976,7 +1979,7 @@ impl Engine {
             if !rx.is_empty() {
                 continue;
             }
-            self.merge_content(&mut res, chits, &q, now, &mut where_cache);
+            self.merge_content(&mut res, chits, now, &mut where_cache);
             res.content_truncated = truncated;
             res.content_done = true;
             res.ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1989,7 +1992,7 @@ impl Engine {
         let t0 = Instant::now();
         let q = Query::parse(text, phrase);
         let now = now_secs() as u32;
-        let filter = Filter { show_system: self.settings.read().show_system, ..Default::default() };
+        let filter = Filter { show_system: self.settings.read().show_system, ..Default::default() }.merged(&q);
         let mut res = SearchRes {
             text: text.to_string(),
             sort: SortBy::Relevance,
@@ -1998,7 +2001,7 @@ impl Engine {
             phrase,
             ..Default::default()
         };
-        if q.is_empty() {
+        if q.terms.is_empty() && filter.is_plain() {
             res.content_done = true;
             return res;
         }
@@ -2018,7 +2021,7 @@ impl Engine {
                 Some(s) => s.search(&q.content_terms, 400, Duration::from_millis(1500), &cancel),
                 None => (Vec::new(), false),
             };
-            self.merge_content(&mut res, chits, &q, now, &mut HashMap::new());
+            self.merge_content(&mut res, chits, now, &mut HashMap::new());
             res.content_truncated = truncated;
         }
         res.content_done = true;
@@ -2028,7 +2031,7 @@ impl Engine {
 
     /// 내용 결과를 이름 결과에 합침 (같은 파일이면 '제목·내용 모두')
     /// `cache`: 경로 → (조각 id, 항목) — 찾는 대로 여러 번 합칠 때 다시 찾지 않게
-    fn merge_content(&self, res: &mut SearchRes, chits: Vec<ContentHit>, q: &Query, now: u32, cache: &mut HashMap<String, Option<(u16, u32)>>) {
+    fn merge_content(&self, res: &mut SearchRes, chits: Vec<ContentHit>, now: u32, cache: &mut HashMap<String, Option<(u16, u32)>>) {
         let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
         let guards: Vec<_> = slots.iter().map(|s| (s.id, s.seg.read())).collect();
         let mut pos: HashMap<(u16, u32), usize> = HashMap::with_capacity(res.hits.len());
@@ -2069,13 +2072,8 @@ impl Engine {
             if flags & fl::DEAD != 0 {
                 continue;
             }
-            if f.kind != crate::query::Kind::All && crate::query::kind_of(g.name(idx), false) != f.kind {
-                continue;
-            }
-            if f.since > 0 && g.mtime[idx as usize] < f.since {
-                continue;
-            }
-            if !q.exts.is_empty() && !crate::query::ext_matches(g.name(idx), &q.exts) {
+            // 종류·날짜·크기·확장자 (검색어 안 조건은 res.filter 에 이미 합쳐 둠)
+            if !f.passes(g, idx) {
                 continue;
             }
             // 같은 파일이 두 번 오면 (경로 대소문자만 다른 옛 기록 등) 한 줄로
@@ -2172,6 +2170,12 @@ mod tests {
         assert!(wait(&|| eng.slots.read().iter().all(|s| s.state() == SlotState::Ready)), "색인 준비");
         assert!(wait(&|| eng.fold_bytes() > 0), "검색 띠 만듦");
         assert_eq!(eng.query_sync("seed lab", true, false).hits.len(), 1);
+        // 조건만 써도 조건에 맞는 파일 모두 (검색어 없이), 조건이 엇갈리면 없음
+        assert_eq!(eng.query_sync("ext:txt", true, false).hits.len(), 51);
+        assert_eq!(eng.query_sync("file1 ext:txt size:<1kb date:오늘", true, false).hits.len(), 11);
+        assert_eq!(eng.query_sync("file1 size:>1mb", true, false).hits.len(), 0);
+        assert_eq!(eng.query_sync("seed lab date:작년", true, false).hits.len(), 0);
+        assert!(eng.query_sync("size:", true, false).hits.is_empty());
         // 숨겨 두면 반납, 그동안도 검색은 됨 (띠 없이)
         eng.set_visible(false);
         eng.maybe_trim(0);

@@ -1,5 +1,6 @@
 //! 화면 — 제목 줄 가운데 검색창, 웹 검색처럼 보이는 결과(또는 촘촘한 목록), 설정, 처음 화면
 
+pub mod conds;
 pub mod fmt;
 pub mod icons;
 pub mod peek;
@@ -9,7 +10,7 @@ pub mod thumbs;
 use crate::content::ContentHit;
 use crate::engine::{Engine, SearchReq, SearchRes, Slot, SlotState};
 use crate::index::{fl, now_secs};
-use crate::query::{Kind, Query, TermKind};
+use crate::query::{Query, TermKind};
 use crate::scan::DriveKind;
 use crate::search::{Filter, Hit, SortBy, M_CONTENT, M_NAME};
 use crate::settings::{Theme, ViewMode};
@@ -35,6 +36,8 @@ const PANE_MIN_AREA: f32 = 820.0;
 const THUMB_W: f32 = 116.0;
 const TITLE_H: f32 = 60.0;
 const TOOLS_H: f32 = 46.0;
+/// 켜진 조건 칩 줄
+const CONDS_H: f32 = 42.0;
 const STATUS_H: f32 = 30.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,43 +52,6 @@ enum Page {
     Search,
     Settings,
     Welcome,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Period {
-    Any,
-    Today,
-    Week,
-    Month,
-    Year,
-}
-
-impl Period {
-    const LIST: [Period; 5] = [Period::Any, Period::Today, Period::Week, Period::Month, Period::Year];
-    fn label(self) -> &'static str {
-        match self {
-            Period::Any => "언제든",
-            Period::Today => "오늘",
-            Period::Week => "최근 7일",
-            Period::Month => "최근 30일",
-            Period::Year => "최근 1년",
-        }
-    }
-    fn since(self, now: u64) -> u32 {
-        let d = match self {
-            Period::Any => return 0,
-            Period::Today => {
-                // 오늘 0시 (현지)
-                let off = fmt::local_offset();
-                let t = now as i64 + off;
-                return (t - t.rem_euclid(86_400) - off).max(0) as u32;
-            }
-            Period::Week => 7,
-            Period::Month => 30,
-            Period::Year => 365,
-        };
-        now.saturating_sub(d * 86_400) as u32
-    }
 }
 
 #[derive(Clone)]
@@ -107,8 +73,12 @@ pub struct App {
     sent: Option<(String, Filter, SortBy, bool, bool, u64)>,
     seq: u64,
     tab: Tab,
-    period: Period,
-    kind: Kind,
+    /// 종류·확장자·크기·수정한 날짜 조건
+    conds: conds::Conds,
+    /// 이번 화면을 그리기 전에 떠 있던 작은 창(조건·고르기) — 그동안 단축키는 쉼
+    popup_open: bool,
+    /// 조건 창이 지난 화면에 열려 있었음 (닫히면 검색창으로 초점)
+    cond_open: bool,
     place: Option<u16>,
     sort: SortBy,
     view: ViewMode,
@@ -189,8 +159,9 @@ impl App {
             sent: None,
             seq: 0,
             tab: Tab::All,
-            period: Period::Any,
-            kind: Kind::All,
+            conds: conds::Conds::default(),
+            popup_open: false,
+            cond_open: false,
             place: None,
             sort: st.sort,
             view: st.view,
@@ -231,12 +202,14 @@ impl App {
     }
 
     fn filter(&self) -> Filter {
-        Filter {
-            kind: self.kind,
-            since: self.period.since(now_secs()),
-            slots: self.place.map(|p| vec![p]).unwrap_or_default(),
-            show_system: self.show_system,
-        }
+        let mut f = Filter { slots: self.place.map(|p| vec![p]).unwrap_or_default(), show_system: self.show_system, ..Default::default() };
+        self.conds.apply(&mut f, now_secs());
+        f
+    }
+
+    /// 검색 결과를 보이는 중 (검색어나 조건이 있음) — 아니면 '최근에 고친 문서'
+    fn is_search(&self) -> bool {
+        !self.query.trim().is_empty() || self.conds.active(now_secs())
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, t: Theme) {
@@ -262,7 +235,7 @@ impl App {
             None => true,
         };
         // 색인이 바뀌면 2.5초에 한 번까지 결과를 새로 (새로 생긴 파일이 곧 보임)
-        if !need && !self.query.trim().is_empty() {
+        if !need && self.is_search() {
             if let Some(s) = &self.sent {
                 if s.5 != changes && now_t - self.last_live > 2.5 {
                     need = true;
@@ -559,6 +532,8 @@ impl App {
         if self.focus_search {
             resp.request_focus();
             self.focus_search = false;
+            // 초점이 검색창으로 옮겨 감 — 목록 초점이 남아 있으면 Enter 가 두 번 먹힘
+            self.list_focus = false;
         }
         if resp.changed() {
             self.list_focus = false;
@@ -593,7 +568,7 @@ impl App {
             Some(r) if !r.recent => (r.hits.len(), r.hits.iter().filter(|h| h.m & M_NAME != 0).count(), r.content_count),
             _ => (0, 0, 0),
         };
-        let searching = !self.query.trim().is_empty();
+        let searching = self.is_search();
         let tabs: [(Tab, &str, usize); 3] = [(Tab::All, "전체", all), (Tab::Name, "파일 이름", name), (Tab::Content, "문서 내용", cont)];
         let mut x = full.left() + 20.0;
         for (t, label, n) in tabs {
@@ -702,22 +677,7 @@ impl App {
                 }
             }
         });
-        let per = self.period.label().to_string();
-        rx = self.dropdown(ui, rx, cy, "period", &per, |app, ui| {
-            for pp in Period::LIST {
-                if menu_item(ui, &app.pal, pp.label(), app.period == pp) {
-                    app.period = pp;
-                }
-            }
-        });
-        let kl = self.kind.label().to_string();
-        rx = self.dropdown(ui, rx, cy, "kind", &kl, |app, ui| {
-            for k in Kind::LIST {
-                if menu_item(ui, &app.pal, k.label(), app.kind == k) {
-                    app.kind = k;
-                }
-            }
-        });
+        rx = self.cond_button(ui, rx, cy);
         let pl = if self.phrase { "띄어 쓴 그대로" } else { "낱말 따로" };
         let _ = self.dropdown(ui, rx, cy, "phrase", pl, |app, ui| {
             if menu_item(ui, &app.pal, "띄어 쓴 그대로 — 'SEED LAB'이 붙은 것만", app.phrase) {
@@ -737,8 +697,6 @@ impl App {
         let r = Rect::from_min_size(egui::pos2(rx - w, cy - 15.0), Vec2::new(w, 30.0));
         let resp = ui.interact(r, ui.scope_id().with(("dd", id)), Sense::click());
         let active = match id {
-            "kind" => self.kind != Kind::All,
-            "period" => self.period != Period::Any,
             "place" => self.place.is_some(),
             "phrase" => !self.phrase,
             _ => false,
@@ -752,9 +710,9 @@ impl App {
         let mut chosen = false;
         egui::Popup::menu(&resp).gap(6.0).show(|ui| {
             ui.set_min_width(170.0);
-            let before = (self.kind, self.period, self.place, self.sort, self.phrase);
+            let before = (self.place, self.sort, self.phrase);
             body(self, ui);
-            if before != (self.kind, self.period, self.place, self.sort, self.phrase) {
+            if before != (self.place, self.sort, self.phrase) {
                 chosen = true;
             }
         });
@@ -762,6 +720,110 @@ impl App {
             self.focus_search = true;
         }
         rx - w - 8.0
+    }
+
+    /// '조건' 단추 — 종류·확장자·크기·수정한 날짜 창을 엶 → 새 오른쪽 끝
+    fn cond_button(&mut self, ui: &mut Ui, rx: f32, cy: f32) -> f32 {
+        let p = self.pal;
+        let now = now_secs();
+        let n = self.conds.chips(now).len();
+        let label = if n > 0 { format!("조건 {n}") } else { "조건".to_string() };
+        let active = n > 0;
+        let g = ui.painter().layout_no_wrap(label, if active { theme::bold(13.0) } else { theme::body(13.0) }, p.text2);
+        let w = g.size().x + 42.0;
+        let r = Rect::from_min_size(egui::pos2(rx - w, cy - 15.0), Vec2::new(w, 30.0));
+        let resp = ui.interact(r, ui.scope_id().with("cond-btn"), Sense::click());
+        let fill = if active {
+            p.accent_soft
+        } else if resp.hovered() || self.cond_open {
+            p.hover_strong
+        } else {
+            p.bg_bar
+        };
+        ui.painter().rect_filled(r, 15, fill);
+        // 깔때기
+        let c = if active { p.accent } else { p.text3 };
+        let ic = egui::pos2(r.left() + 17.0, cy);
+        let pts: Vec<Pos2> = [(-6.0, -5.0), (6.0, -5.0), (1.5, 0.5), (1.5, 5.5), (-1.5, 4.0), (-1.5, 0.5)].iter().map(|&(x, y)| ic + Vec2::new(x, y)).collect();
+        ui.painter().add(egui::Shape::closed_line(pts, Stroke::new(1.4, c)));
+        ui.painter().galley(egui::pos2(r.left() + 29.0, cy - g.size().y / 2.0), g, if active { p.accent } else { p.text2 });
+        let frame = Frame::popup(ui.style()).inner_margin(Margin::same(14));
+        let resize = std::mem::take(&mut self.conds.resized);
+        let shown = egui::Popup::from_toggle_button_response(&resp)
+            .sizing_pass(resize)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .frame(frame)
+            .show(|ui| self.conds.panel(ui, &p, now));
+        let open = shown.is_some();
+        if self.cond_open && !open {
+            self.focus_search = true;
+        }
+        self.cond_open = open;
+        if !open {
+            resp.on_hover_text("종류·확장자·크기·수정한 날짜로 좁히기\n검색창에 바로 써도 됨: ext:pdf  size:>10mb  date:지난달");
+        }
+        rx - w - 8.0
+    }
+
+    /// 켜진 조건 칩 줄 — 칩을 누르면 그 조건만 풂
+    fn cond_chips(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        let full = ui.max_rect();
+        let cy = full.center().y;
+        let now = now_secs();
+        ui.painter().line_segment([egui::pos2(full.left(), full.bottom() - 0.5), egui::pos2(full.right(), full.bottom() - 0.5)], Stroke::new(1.0, p.line));
+        let mut x = full.left() + 20.0;
+        let g = ui.painter().layout_no_wrap("조건".into(), theme::bold(12.5), p.text3);
+        ui.painter().galley(egui::pos2(x, cy - g.size().y / 2.0), g.clone(), p.text3);
+        x += g.size().x + 12.0;
+        let mut clear: Option<Option<conds::Which>> = None;
+        let chips = self.conds.chips(now);
+        let room = full.right() - 130.0;
+        for (w, label) in chips {
+            let head = match w {
+                conds::Which::Kind => "종류",
+                conds::Which::Ext => "확장자",
+                conds::Which::Size => "크기",
+                conds::Which::Date => "날짜",
+            };
+            let max = (room - x - 40.0).max(60.0);
+            let job = single_line(&format!("{head}  {label}"), theme::body(12.5), p.accent, max, false);
+            let lg = ui.painter().layout_job(job);
+            let br = Rect::from_min_size(egui::pos2(x, cy - 14.0), Vec2::new(lg.size().x + 38.0, 28.0));
+            let resp = ui.interact(br, ui.scope_id().with(("cond-chip", w as u8)), Sense::click());
+            ui.painter().rect_filled(br, 14, p.accent_soft);
+            if resp.hovered() {
+                ui.painter().rect_stroke(br, 14, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+            }
+            ui.painter().galley(egui::pos2(br.left() + 12.0, cy - lg.size().y / 2.0), lg, p.accent);
+            let xc = egui::pos2(br.right() - 14.0, cy);
+            let st = Stroke::new(1.4, p.accent);
+            ui.painter().line_segment([xc + Vec2::new(-3.5, -3.5), xc + Vec2::new(3.5, 3.5)], st);
+            ui.painter().line_segment([xc + Vec2::new(3.5, -3.5), xc + Vec2::new(-3.5, 3.5)], st);
+            if resp.on_hover_text("누르면 이 조건을 뺌").clicked() {
+                clear = Some(Some(w));
+            }
+            x = br.right() + 8.0;
+            if x > room {
+                break;
+            }
+        }
+        let g = ui.painter().layout_no_wrap("모두 지우기".into(), theme::body(12.5), p.text3);
+        let br = Rect::from_min_size(egui::pos2(x + 2.0, cy - 14.0), Vec2::new(g.size().x + 20.0, 28.0));
+        let resp = ui.interact(br, ui.scope_id().with("cond-clear"), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(br, 14, p.hover_strong);
+        }
+        ui.painter().galley(egui::pos2(br.left() + 10.0, cy - g.size().y / 2.0), g, if resp.hovered() { p.danger } else { p.text3 });
+        if resp.clicked() {
+            clear = Some(None);
+        }
+        if let Some(w) = clear {
+            self.conds.clear(w);
+            self.focus_search = true;
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
@@ -825,7 +887,7 @@ impl App {
         }
         let _ = busy;
         if let Some(r) = &self.res {
-            if !r.recent && !self.query.trim().is_empty() {
+            if !r.recent && self.is_search() {
                 let s = if r.content_done { format!("{:.1}ms", r.ms) } else { "문서 내용 찾는 중…".into() };
                 ui.painter().text(egui::pos2(full.right() - 14.0, cy), Align2::RIGHT_CENTER, s, small, p.text3);
             }
@@ -837,7 +899,7 @@ impl App {
         let n = self.view_len();
         let res = self.res.clone();
         let full = ui.max_rect();
-        let searching = !self.query.trim().is_empty();
+        let searching = self.is_search();
         // 색인이 아직 없음
         if self.eng.total_entries() == 0 {
             self.center_msg(ui, "23F3", "검색할 파일 목록을 만들고 있어요", "드라이브를 처음 훑는 중 — 잠시 뒤 바로 찾을 수 있음");
@@ -867,14 +929,17 @@ impl App {
                 return;
             }
             if res.content_done || self.tab != Tab::Content {
-                let sub = if !self.content_on {
-                    "위쪽 '문서 내용'을 켜면 문서 속 글자도 찾음"
-                } else if !self.show_system {
-                    "철자를 바꿔 보거나 거르기(종류·기간·위치)를 풀어 보세요"
+                let conds_on = self.conds.active(now_secs()) || res.filter != self.filter();
+                let (title, sub) = if self.query.trim().is_empty() {
+                    ("조건에 맞는 파일이 없어요", "위쪽 칩을 눌러 조건을 하나씩 풀어 보세요")
+                } else if conds_on {
+                    ("찾는 파일이 없어요", "조건(종류·확장자·크기·날짜)이나 위치를 풀어 보세요")
+                } else if !self.content_on {
+                    ("찾는 파일이 없어요", "위쪽 '문서 내용'을 켜면 문서 속 글자도 찾음")
                 } else {
-                    "철자를 바꿔 보세요"
+                    ("찾는 파일이 없어요", "철자를 바꿔 보세요")
                 };
-                self.center_msg(ui, "1F50E", "찾는 파일이 없어요", sub);
+                self.center_msg(ui, "1F50E", title, sub);
             }
             return;
         }
@@ -1042,7 +1107,8 @@ impl App {
         let tips = [
             ("SEED LAB", "띄어 쓴 그대로 — SEED_LAB·seedlab 도 찾음"),
             ("ㅅㅇㄱㅎ", "초성만 쳐도 '사업계획서'"),
-            ("*.pdf", "와일드카드 · ext:hwp 로 확장자 거르기"),
+            ("*.pdf", "와일드카드 · ext:hwp;pdf 로 확장자 거르기"),
+            ("size:>10mb", "크기 · date:지난달 로 수정한 날짜 — 위쪽 '조건'에서 골라도 됨"),
             ("보고서 -초안", "앞에 - 를 붙이면 그 낱말은 빼기"),
             ("문서\\계약", "\\ 가 들어가면 경로에서 찾기"),
             ("낱말 따로", "위쪽 '띄어 쓴 그대로'를 바꾸면 떨어진 낱말도 찾음"),
@@ -1068,14 +1134,20 @@ impl App {
         );
     }
 
-    /// 이름에서 검색어 자리 찾기 (바이트 범위)
-    fn name_marks(&mut self, name: &str) -> Vec<(usize, usize)> {
+    /// 지금 결과를 낸 검색어 (해석해 둔 것)
+    fn shown_query(&mut self) -> &Query {
         let (qtext, phrase) = self.res.as_ref().map(|r| (r.text.clone(), r.phrase)).unwrap_or_default();
         let fresh = matches!(&self.qcache, Some((t, p, _)) if *t == qtext && *p == phrase);
         if !fresh {
-            self.qcache = Some((qtext.clone(), phrase, Query::parse(&qtext, phrase)));
+            let q = Query::parse(&qtext, phrase);
+            self.qcache = Some((qtext, phrase, q));
         }
-        let Some((_, _, q)) = &self.qcache else { return Vec::new() };
+        &self.qcache.as_ref().expect("방금 채움").2
+    }
+
+    /// 이름에서 검색어 자리 찾기 (바이트 범위)
+    fn name_marks(&mut self, name: &str) -> Vec<(usize, usize)> {
+        let q = self.shown_query();
         let mut out = Vec::new();
         let lower: Vec<u8> = name.bytes().map(|b| b.to_ascii_lowercase()).collect();
         for t in q.terms.iter().filter(|t| !t.neg) {
@@ -1291,7 +1363,7 @@ impl App {
             let bg = if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) };
             bx = badge(ui, egui::pos2(bx, y + 10.0), t, bg, p.ok);
             any = true;
-        } else if !recent && h.m & M_NAME != 0 {
+        } else if !recent && h.m & M_NAME != 0 && !self.shown_query().terms.is_empty() {
             bx = badge(ui, egui::pos2(bx, y + 10.0), "제목", p.bg_bar, p.text2);
             any = true;
         }
@@ -1566,6 +1638,10 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
+        // 조건·고르기 창이 떠 있으면 Esc 는 그 창만 닫고, 글자·Enter 는 그 창의 칸으로
+        if self.popup_open {
+            return;
+        }
         let n = self.view_len();
         let page_rows = ((self.view_h / if self.view == ViewMode::Cards { CARD_H } else { ROW_H }) as usize).max(1);
         let mut moved = false;
@@ -2308,6 +2384,7 @@ impl eframe::App for App {
         if self.page == Page::Search {
             self.maybe_search(now_t);
         }
+        self.popup_open = egui::Popup::is_any_open(&ctx);
         let p = self.pal;
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, p.bg);
@@ -2316,6 +2393,9 @@ impl eframe::App for App {
         match self.page {
             Page::Search => {
                 egui::Panel::top("tools").exact_size(TOOLS_H).frame(Frame::NONE.fill(p.bg)).show(ui, |ui| self.tools_bar(ui));
+                if self.conds.active(now_secs()) {
+                    egui::Panel::top("conds").exact_size(CONDS_H).frame(Frame::NONE.fill(p.bg)).show(ui, |ui| self.cond_chips(ui));
+                }
                 egui::CentralPanel::no_frame().show(ui, |ui| self.results(ui));
             }
             Page::Settings => {

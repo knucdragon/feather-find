@@ -24,10 +24,107 @@ pub struct Filter {
     pub kind: Kind,
     /// 이 시각(유닉스 초) 이후에 바뀐 것만, 0이면 제한 없음
     pub since: u32,
+    /// 이 시각 전에 바뀐 것만, 0이면 제한 없음
+    pub until: u32,
+    /// 크기 (최소, 최대) — 둘 다 포함, 폴더는 빠짐
+    pub size: Option<(u64, u64)>,
+    /// 이 확장자만 (소문자, 비면 모두) — 폴더는 빠짐
+    pub exts: Vec<String>,
+    /// 이 확장자는 빼기
+    pub not_exts: Vec<String>,
     /// 이 조각들만 (비면 모두)
     pub slots: Vec<u16>,
     /// 시스템 영역·숨은 시스템 파일도 보기
     pub show_system: bool,
+}
+
+impl Filter {
+    /// 화면에서 고른 조건에 검색어 안 조건(`ext:` `size:` `date:`)을 더함 — 둘 다 맞아야 함
+    pub fn merged(&self, q: &Query) -> Filter {
+        let mut f = self.clone();
+        if let Some((a, b)) = q.date {
+            f.since = f.since.max(a);
+            f.until = match (f.until, b) {
+                (0, x) | (x, 0) => x,
+                (x, y) => x.min(y),
+            };
+        }
+        if let Some((lo, hi)) = q.size {
+            f.size = Some(match f.size {
+                Some((a, b)) => (a.max(lo), b.min(hi)),
+                None => (lo, hi),
+            });
+        }
+        if !q.exts.is_empty() {
+            if f.exts.is_empty() {
+                f.exts = q.exts.clone();
+            } else {
+                f.exts.retain(|e| q.exts.contains(e));
+                if f.exts.is_empty() {
+                    // 서로 엇갈림 → 아무것도 안 맞게
+                    f.exts.push(crate::cond::NO_EXT.to_string());
+                }
+            }
+        }
+        for e in &q.not_exts {
+            if !f.not_exts.contains(e) {
+                f.not_exts.push(e.clone());
+            }
+        }
+        f
+    }
+
+    /// 이름과 상관없는 조건이 하나도 없음 (검색어가 비면 '최근에 고친 문서'를 보임)
+    pub fn is_plain(&self) -> bool {
+        self.kind == Kind::All && self.since == 0 && self.until == 0 && self.size.is_none() && self.exts.is_empty() && self.not_exts.is_empty()
+    }
+
+    /// 수치 조건 (날짜·크기) — 이름을 읽기 전에 먼저 봄
+    #[inline]
+    fn pass_num(&self, seg: &Segment, i: usize, is_dir: bool) -> bool {
+        if self.since > 0 || self.until > 0 {
+            // 날짜를 모르는 항목(0)은 날짜 조건에 안 맞음
+            let mt = seg.mtime[i];
+            if mt == 0 || mt < self.since || (self.until > 0 && mt >= self.until) {
+                return false;
+            }
+        }
+        if let Some((lo, hi)) = self.size {
+            if is_dir {
+                return false;
+            }
+            let s = seg.size[i];
+            if s < lo || s > hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 이름으로 보는 조건 (종류·확장자)
+    #[inline]
+    fn pass_name(&self, name: &[u8], is_dir: bool) -> bool {
+        if self.kind != Kind::All && kind_of(name, is_dir) != self.kind {
+            return false;
+        }
+        if !self.exts.is_empty() && (is_dir || !ext_matches(name, &self.exts)) {
+            return false;
+        }
+        if !self.not_exts.is_empty() && !is_dir && ext_matches(name, &self.not_exts) {
+            return false;
+        }
+        true
+    }
+
+    /// 항목 하나가 조건에 맞는지 (이름 검색 밖에서 — 내용 결과 거르기)
+    pub fn passes(&self, seg: &Segment, i: u32) -> bool {
+        let iu = i as usize;
+        if iu >= seg.len() {
+            return false;
+        }
+        let is_dir = seg.flags[iu] & fl::DIR != 0;
+        self.pass_num(seg, iu, is_dir) && self.pass_name(seg.name(i), is_dir)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -123,15 +220,12 @@ fn check(seg: &Segment, i: u32, q: &Query, f: &Filter, now: u32, sc: &mut Scratc
     if !f.show_system && fl::sys_hidden(fl_) {
         return None;
     }
-    if f.since > 0 && seg.mtime[i as usize] < f.since {
+    let is_dir = fl_ & fl::DIR != 0;
+    if !f.pass_num(seg, i as usize, is_dir) {
         return None;
     }
     let name = seg.name(i);
-    let is_dir = fl_ & fl::DIR != 0;
-    if f.kind != Kind::All && kind_of(name, is_dir) != f.kind {
-        return None;
-    }
-    if !q.exts.is_empty() && (is_dir || !ext_matches(name, &q.exts)) {
+    if !f.pass_name(name, is_dir) {
         return None;
     }
     let mut score = 0i32;
@@ -156,6 +250,9 @@ fn check(seg: &Segment, i: u32, q: &Query, f: &Filter, now: u32, sc: &mut Scratc
 
 /// 이름 검색. `within`이 있으면 그 결과 안에서만 다시 찾음 (이어 치기)
 pub fn search_names(segs: &[(u16, &Segment)], q: &Query, f: &Filter, now: u32, within: Option<&[Hit]>) -> Vec<Hit> {
+    // 검색어 안 조건도 함께 (이미 합친 것을 넘겨도 같음)
+    let merged = f.merged(q);
+    let f = &merged;
     let mut out: Vec<Hit> = Vec::new();
     for &(slot, seg) in segs {
         if !f.slots.is_empty() && !f.slots.contains(&slot) {
@@ -376,6 +473,55 @@ mod tests {
         assert_eq!(r.len(), 2);
     }
 
+    #[test]
+    fn conditions() {
+        use crate::cond::{KB, MB};
+        let mut s = Segment::new(if cfg!(windows) { "C:\\" } else { "/" });
+        let users = s.add(0, &e("Users", true, 1_500_000));
+        let mut add = |name: &str, size: u64, mtime: u32| s.add(users, &RawEntry { name: name.into(), flags: 0, size, mtime });
+        let small = add("보고서 초안.hwp", 10 * KB, 1_000_000);
+        let big = add("보고서 원본.pdf", 50 * MB, 1_200_000);
+        let tmp = add("보고서.tmp", 5 * KB, 1_300_000);
+        let pic = add("현장 사진.jpg", 3 * MB, 1_400_000);
+        let empty = add("빈 보고서.txt", 0, 1_100_000);
+        let segs = [(0u16, &s)];
+        let ids = |q: &str, f: &Filter| -> Vec<u32> {
+            let mut v: Vec<u32> = search_names(&segs, &Query::parse(q, false), f, 2_000_000, None).iter().map(|h| h.idx).collect();
+            v.sort();
+            v
+        };
+        let none = Filter::default();
+        assert_eq!(ids("보고서", &none), vec![small, big, tmp, empty]);
+        // 크기 (폴더는 빠짐)
+        assert_eq!(ids("보고서 size:>1mb", &none), vec![big]);
+        assert_eq!(ids("size:<1mb", &none), vec![small, tmp, empty]);
+        assert_eq!(ids("size:0", &none), vec![empty]);
+        let f = Filter { size: Some((MB, 10 * MB)), ..Default::default() };
+        assert_eq!(ids("", &f), vec![pic]);
+        // 날짜 [since, until)
+        let f = Filter { since: 1_100_000, until: 1_300_000, ..Default::default() };
+        assert_eq!(ids("", &f), vec![big, empty]);
+        // 확장자 넣기·빼기, 화면 조건과 검색어 조건이 둘 다 맞아야 함
+        assert_eq!(ids("보고서 -ext:tmp", &none), vec![small, big, empty]);
+        let f = Filter { exts: vec!["hwp".into(), "pdf".into()], ..Default::default() };
+        assert_eq!(ids("보고서", &f), vec![small, big]);
+        assert_eq!(ids("보고서 ext:pdf", &f), vec![big]);
+        assert_eq!(ids("보고서 ext:jpg", &f), Vec::<u32>::new());
+        let f = Filter { not_exts: vec!["tmp".into()], kind: Kind::Doc, ..Default::default() };
+        assert_eq!(ids("보고서", &f), vec![small, big, empty]);
+        // 합친 조건은 다시 합쳐도 같음
+        let q = Query::parse("보고서 ext:pdf size:>1kb date:2026", false);
+        let m1 = f.merged(&q);
+        assert_eq!(m1.merged(&q), m1);
+        assert!(!m1.is_plain() && Filter::default().is_plain());
+        // passes = 이름 검색 안 거르기와 같음
+        for i in 1..s.len() as u32 {
+            let f = Filter { size: Some((0, MB)), not_exts: vec!["tmp".into()], ..Default::default() };
+            let named = search_names(&segs, &Query::parse("", false), &f, 2_000_000, None).iter().any(|h| h.idx == i);
+            assert_eq!(f.passes(&s, i), named, "{i}");
+        }
+    }
+
     /// 100만 개 속도 확인: cargo test --release bench_million -- --nocapture --ignored
     /// 위쪽만 줄 세우기 = 다 줄 세운 것의 앞부분, 보이는 항목 띠 = 띠 없이 찾은 결과
     #[test]
@@ -499,7 +645,7 @@ mod tests {
                 s.flags[i] |= fl::SYSAREA;
             }
         }
-        let qs_list = ["seed lab", "ㅅㅇㄱㅎ", "*.pdf", "2026 보고서 -최종", "e", "기술이전 ext:hwp", "보고서", "invoice 99"];
+        let qs_list = ["seed lab", "ㅅㅇㄱㅎ", "*.pdf", "2026 보고서 -최종", "e", "기술이전 ext:hwp", "보고서", "invoice 99", "size:>900kb", "ext:pdf;hwp -ext:tmp"];
         let mut before = Vec::new();
         {
             let segs = [(0u16, &s)];

@@ -74,6 +74,27 @@ pub fn run(args: &[String]) -> i32 {
     let c = names("ㅅㅇㄱㅎ", true);
     println!("  초성: {c:?}");
     check(c.iter().any(|n| n.contains("사업계획서")), "초성 검색");
+    // 조건 — 검색어 없이 조건만, 크기·날짜·확장자 (실제 디스크 크기·시각으로)
+    let files: Vec<u32> = (1..g.len() as u32).filter(|&i| !g.is_dir(i) && !g.is_dead(i)).collect();
+    let big = files.iter().map(|&i| g.size[i as usize]).max().unwrap_or(0);
+    let want_big = files.iter().filter(|&&i| g.size[i as usize] == big).count();
+    let got_big = names(&format!("size:>={big}"), true).len();
+    println!("  조건 size:>={big} → {got_big}개 (기대 {want_big}개)");
+    check(big > 0 && got_big == want_big, "크기 조건만으로 찾기");
+    let some_ext = files.iter().map(|&i| crate::query::ext_of(g.name(i)).to_ascii_lowercase()).find(|e| !e.is_empty());
+    if let Some(e) = some_ext {
+        let e = String::from_utf8_lossy(&e).to_string();
+        let want = files.iter().filter(|&&i| crate::query::ext_of(g.name(i)).eq_ignore_ascii_case(e.as_bytes())).count();
+        let got = names(&format!("ext:{e}"), true).len();
+        let without = names(&format!("size:>=0 -ext:{e}"), true).len();
+        println!("  조건 ext:{e} → {got}개 (기대 {want}개), 빼기 → {without}개");
+        check(got == want && without == files.len() - want, "확장자 넣기·빼기 조건");
+    }
+    let newest = files.iter().map(|&i| g.mtime[i as usize]).max().unwrap_or(0);
+    let day = crate::cond::day_text(newest);
+    let got_day = names(&format!("date:{day}"), true);
+    println!("  조건 date:{day} → {}개", got_day.len());
+    check(!got_day.is_empty() && names("date:1990", true).is_empty(), "날짜 조건");
 
     // 5) 저장·불러오기
     let tmp = std::env::temp_dir().join("ff-selftest.ffi");

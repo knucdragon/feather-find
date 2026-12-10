@@ -1,0 +1,34 @@
+**********************
+PowerShell transcript start
+Start time: 20261210144357
+Username: runnervmadfh8\runneradmin
+RunAs User: runnervmadfh8\runneradmin
+Configuration Name: 
+Machine: runnervmadfh8 (Microsoft Windows NT 10.0.26100.0)
+Host Application: C:\Program Files\PowerShell\7\pwsh.dll -command . 'D:\a\_temp\0576d476-6988-4213-86c2-54f53484c6cd.ps1'
+Process ID: 6892
+PSVersion: 7.6.10
+PSEdition: Core
+GitCommitId: 7.6.10
+OS: Microsoft Windows 10.0.26100
+Platform: Win32NT
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1, 6.0, 7.0
+PSRemotingProtocolVersion: 2.4
+SerializationVersion: 1.1.0.1
+WSManStackVersion: 3.0
+**********************
+
+DisplayName DisplayVersion Publisher
+----------- -------------- ---------
+깃털파인더  0.3.8          깃털x
+앱 및 기능: 깃털파인더 0.3.8 / 깃털x
+설치 뒤 자동 실행: True
+[1796913839] 화면을 띄우지 못함: egui_glow: OpenGL: egui_glow requires opengl 2.0+.
+[1796913839] DirectX 로 다시 띄움: true
+[1796913953] 화면을 띄우지 못함: egui_glow: OpenGL: egui_glow requires opengl 2.0+.
+[1796913953] DirectX 로 다시 띄움: true
+설치·실행·지우기 시험 통과
+**********************
+PowerShell transcript end
+End time: 20261210144619
+**********************

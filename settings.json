@@ -1,0 +1,58 @@
+{
+  "roots": [
+    {
+      "path": "C:\\",
+      "enabled": false,
+      "content": false,
+      "kind": "Local",
+      "label": "Windows",
+      "provider": "",
+      "auto": true
+    },
+    {
+      "path": "D:\\",
+      "enabled": false,
+      "content": false,
+      "kind": "Local",
+      "label": "Temp",
+      "provider": "",
+      "auto": true
+    },
+    {
+      "path": "D:\\a\\_temp\\ff 시험",
+      "enabled": true,
+      "content": true,
+      "kind": "Folder",
+      "label": "시험",
+      "provider": "",
+      "auto": false
+    }
+  ],
+  "excludes": [],
+  "content_index": true,
+  "content_search": true,
+  "phrase": true,
+  "content_max_mb": 100,
+  "ocr": true,
+  "fast_index": false,
+  "theme": "System",
+  "view": "List",
+  "preview": true,
+  "preview_w": 360.0,
+  "name_col": 0.45,
+  "ui_rev": 1,
+  "sort": "Relevance",
+  "dirs": "Mixed",
+  "show_system": false,
+  "hotkey": true,
+  "autostart": true,
+  "first_run_done": true,
+  "rescan_minutes": 30,
+  "recent_mine": true,
+  "recent_others": false,
+  "my_names": [],
+  "not_me": [],
+  "directx": true,
+  "win_w": 1280.0,
+  "win_h": 760.0
+}

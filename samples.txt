@@ -1,0 +1,2 @@
+MERG NOT subset; don't know how to subset; dropped
+만든 경로 길이 321

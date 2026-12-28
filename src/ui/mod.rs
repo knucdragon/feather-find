@@ -1267,7 +1267,15 @@ impl App {
             }
         }
         out.sort();
-        out
+        // 겹친 자리는 하나로 (다른 표기 'yu네트웍'과 'YU네트웍스'가 함께 맞을 때 끝까지 칠함)
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+        for (s, e) in out {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        merged
     }
 
     fn card(&mut self, ui: &mut Ui, i: usize, h: &Hit, recent: bool) {

@@ -10,6 +10,7 @@ pub mod chatgpt;
 pub mod plan;
 pub mod rerank;
 pub mod score;
+pub mod spell;
 
 pub use chatgpt::{AiError, ChatGpt, View};
 pub use plan::Plan;

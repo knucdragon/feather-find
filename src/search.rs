@@ -367,6 +367,54 @@ pub fn search_names(segs: &[(u16, &Segment)], q: &Query, f: &Filter, now: u32, w
     out
 }
 
+/// 이름을 비슷한 글자로 찾기 (자모 편집 거리) — 자연어 검색에서 회사·기관 이름 표기가 조금 달라도
+pub fn search_fuzzy_names(segs: &[(u16, &Segment)], pats: &[crate::fuzzy::Pattern], cq: &Query, f: &Filter, now: u32) -> Vec<Hit> {
+    if pats.is_empty() {
+        return Vec::new();
+    }
+    let merged = f.merged(cq);
+    let f = &merged;
+    let mut out: Vec<Hit> = Vec::new();
+    for &(slot, seg) in segs {
+        if !f.slots.is_empty() && !f.slots.contains(&slot) {
+            continue;
+        }
+        let n = seg.len();
+        let part: Vec<Hit> = (0..n.div_ceil(CHUNK))
+            .into_par_iter()
+            .flat_map_iter(|c| {
+                let start = c * CHUNK;
+                let end = (start + CHUNK).min(n);
+                let mut buf: Vec<u32> = Vec::with_capacity(128);
+                let mut local = Vec::new();
+                for i in start..end {
+                    let i = i as u32;
+                    let fl_ = seg.flags[i as usize];
+                    if fl_ & fl::DEAD != 0 || i == 0 || (!f.show_system && fl::sys_hidden(fl_)) {
+                        continue;
+                    }
+                    let is_dir = fl_ & fl::DIR != 0;
+                    if !f.pass_num(seg, i as usize, is_dir) {
+                        continue;
+                    }
+                    let name = seg.name(i);
+                    if !f.pass_name(name, is_dir) {
+                        continue;
+                    }
+                    let Ok(s) = std::str::from_utf8(name) else { continue };
+                    crate::fuzzy::jamo(s, &mut buf);
+                    if pats.iter().any(|p| p.is_match(&buf)) {
+                        local.push(Hit { slot, idx: i, score: 60 + base_score(seg, i, name, fl_, now), m: M_NAME, extra: 0 });
+                    }
+                }
+                local
+            })
+            .collect();
+        out.extend(part);
+    }
+    out
+}
+
 /// 검색어가 비었을 때 첫 화면 — 최근에 고친 문서
 pub fn recent_docs(segs: &[(u16, &Segment)], f: &Filter, now: u32, limit: usize) -> Vec<Hit> {
     let since = if f.since > 0 { f.since } else { now.saturating_sub(30 * 86_400) };

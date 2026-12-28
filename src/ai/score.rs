@@ -1,7 +1,8 @@
 //! 자연어 검색 관련도 (%) — PC 안에서만 계산
 //!
 //! - 질문 속 개념(같은 뜻 표기 여러 개 + 중요도 1~3)이 파일 이름·본문에 얼마나 들어 있는지
-//! - 개념마다: 이름에 있으면 1.0, 본문에만 있으면 0.80 + 나온 횟수에 따라 최대 0.15 더함, 없으면 0
+//! - 개념마다: 이름에 있으면 1.0(비슷한 글자면 0.97), 본문에만 있으면 0.80 + 나온 횟수에 따라 최대 0.15 더함, 없으면 0
+//! - 회사·기관 이름은 다른 표기(YU↔와이유, 네트웍스↔네트워크 …)도 같은 개념으로 봄 (spell.rs)
 //! - 관련도 = 중요도로 가중한 평균 × 100 (소수 첫째 자리)
 //! - 2단계(AI 판단)를 켜면 위쪽 후보는 AI 점수 65% + 이 점수 35%로 섞음
 
@@ -17,21 +18,48 @@ const BODY_MAX: usize = 4 << 20;
 /// 찾기 좋게 바꾼 개념
 pub struct Prepared {
     syn: Vec<Vec<Vec<u8>>>,
+    /// 이름을 비슷한 글자로 맞춰 볼 패턴 (회사·기관 이름)
+    fz: Vec<Vec<crate::fuzzy::Pattern>>,
     w: Vec<f32>,
 }
 
 impl Prepared {
     pub fn new(concepts: &[Concept]) -> Prepared {
         let mut syn = Vec::new();
+        let mut fz = Vec::new();
         let mut w = Vec::new();
         for c in concepts {
-            let s: Vec<Vec<u8>> = c.words.iter().map(|x| content::norm_term(x).into_bytes()).filter(|x| !x.is_empty()).collect();
+            let mut words: Vec<String> = c.words.clone();
+            let mut pats: Vec<crate::fuzzy::Pattern> = Vec::new();
+            for x in &c.words {
+                if super::spell::is_name_like(x) {
+                    let n = super::spell::norm(x);
+                    let vs = super::spell::variants(x);
+                    // 비슷한 글자 패턴: 쓴 표기 + 약자 글자만 바꾼 표기 (YU네트웍스 → 와이유네트웍스)
+                    let other = super::spell::script_swap(&n);
+                    for w in std::iter::once(n).chain(other) {
+                        if let Some(p) = crate::fuzzy::Pattern::new(&w) {
+                            pats.push(p);
+                        }
+                    }
+                    words.extend(vs);
+                }
+            }
+            pats.truncate(4);
+            let mut s: Vec<Vec<u8>> = Vec::new();
+            for x in &words {
+                let b = content::norm_term(x).into_bytes();
+                if !b.is_empty() && !s.contains(&b) {
+                    s.push(b);
+                }
+            }
             if !s.is_empty() {
                 syn.push(s);
+                fz.push(pats);
                 w.push(c.w.clamp(1, 3) as f32);
             }
         }
-        Prepared { syn, w }
+        Prepared { syn, fz, w }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -44,12 +72,24 @@ impl Prepared {
             return 0.0;
         }
         let nname = content::norm_term(name).into_bytes();
+        let mut jamo: Vec<u32> = Vec::new();
         let mut sum = 0.0f32;
         let mut tot = 0.0f32;
-        for (s, &w) in self.syn.iter().zip(&self.w) {
+        for ((s, fz), &w) in self.syn.iter().zip(&self.fz).zip(&self.w) {
             tot += w;
+            let mut fuzzy_name = || {
+                if fz.is_empty() {
+                    return false;
+                }
+                if jamo.is_empty() {
+                    crate::fuzzy::jamo(name, &mut jamo);
+                }
+                fz.iter().any(|p| p.is_match(&jamo))
+            };
             let p = if s.iter().any(|t| memchr::memmem::find(&nname, t).is_some()) {
                 1.0
+            } else if fuzzy_name() {
+                0.97
             } else {
                 let cnt: usize = match body {
                     Some(b) => s.iter().map(|t| memchr::memmem::find_iter(b, t).take(50).count()).sum(),
@@ -153,6 +193,15 @@ mod tests {
         assert_eq!(Prepared::new(&[]).score("x", None), 0.0);
         // 소수 첫째 자리
         assert_eq!((s * 10.0).fract(), 0.0);
+        // 다른 표기·비슷한 글자도 같은 회사로
+        let one = vec![c(&["YU네트웍스"], 3), c(&["겸직"], 3)];
+        let q = Prepared::new(&one);
+        assert_eq!(q.score("와이유네트워크 겸직 허가.hwp", None), 100.0);
+        assert_eq!(q.score("yu네트웍 겸직.pdf", None), 100.0);
+        let s3 = q.score("와이유넷웍스 겸직.hwp", None);
+        assert!(s3 > 98.0 && s3 < 100.0, "{s3}");
+        let b3 = norm("주식회사 와이유네트워크 대표이사의 겸직 건");
+        assert!(q.score("공문.hwp", Some(&b3)) > 80.0);
         // 섞기
         assert_eq!(blend(80.0, Some(90.0)), 86.5);
         assert_eq!(blend(80.0, None), 80.0);

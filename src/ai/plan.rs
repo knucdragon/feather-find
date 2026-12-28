@@ -5,6 +5,7 @@
 //! - 계획은 '낱말 묶음마다 하나씩 검색해 합치기' — 묶음 안 낱말은 모두(그리고), 묶음끼리는 하나라도(또는)
 //! - 개념(같은 뜻 표기 여러 개 + 중요도)은 찾은 파일마다 관련도(%)를 매길 때 씀
 
+use super::spell;
 use crate::cond;
 use crate::query::Kind;
 use serde_json::Value;
@@ -58,13 +59,67 @@ impl Plan {
     }
 
     /// 엔진에 보낼 검색어들 — 낱말 묶음 + 조건. 낱말이 없으면 조건만 하나
+    /// 뒤에 이름 낱말의 다른 표기(낱말 하나 묶음)와 비슷한 글자 찾기(`~낱말`)를 덧붙임 — 앞쪽 차례는 `queries` 와 같음
     pub fn variants(&self) -> Vec<String> {
         let c = self.cond_text();
         let join = |q: &str| if c.is_empty() { q.to_string() } else if q.is_empty() { c.clone() } else { format!("{q} {c}") };
         if self.queries.is_empty() {
             return if c.is_empty() { Vec::new() } else { vec![c.clone()] };
         }
-        self.queries.iter().map(|q| join(q)).collect()
+        let mut v: Vec<String> = self.queries.iter().map(|q| join(q)).collect();
+        v.extend(self.spell_extra().iter().map(|w| join(w)));
+        v.extend(self.fuzzy_words().iter().map(|w| join(&format!("~{w}"))));
+        v
+    }
+
+    /// 회사·기관 이름 같은 낱말 (표기를 바꿔 볼 것) — AI 계획은 중요도 3 개념, 바로 해석은 모든 낱말
+    pub fn name_words(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in &self.concepts {
+            if self.from_ai && c.w < 3 {
+                continue;
+            }
+            for w in &c.words {
+                if spell::is_name_like(w) && !out.iter().any(|x| spell::norm(x) == spell::norm(w)) {
+                    out.push(w.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 이름 낱말의 다른 표기 — 이미 있는 묶음과 겹치지 않는 것만 (10개까지)
+    pub fn spell_extra(&self) -> Vec<String> {
+        let have: Vec<String> = self.queries.iter().map(|q| spell::norm(q)).collect();
+        let mut out: Vec<String> = Vec::new();
+        for w in self.name_words() {
+            for v in spell::variants(&w) {
+                if !have.contains(&v) && !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        out.truncate(10);
+        out
+    }
+
+    /// 비슷한 글자로 이름을 찾을 낱말 — 이름 낱말과 그 한글 읽기 (4개까지, 자모 7개 이상)
+    pub fn fuzzy_words(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |w: String| {
+            if crate::fuzzy::Pattern::new(&w).is_some() && !out.contains(&w) && out.len() < 4 {
+                out.push(w);
+            }
+        };
+        for w in self.name_words() {
+            let n = spell::norm(&w);
+            let other = spell::script_swap(&n);
+            push(n);
+            if let Some(o) = other {
+                push(o);
+            }
+        }
+        out
     }
 
     /// 화면에 보일 조건들 (이름, 값)
@@ -340,7 +395,7 @@ JSON 모양:
 {{"concepts":[{{"words":["같은 뜻 표기", ...],"w":중요도}}, ...], "queries":["낱말 묶음", ...], "ext":["확장자", ...], "kind":"", "date":"", "size":"", "note":""}}
 
 규칙:
-- concepts: 질문 속 핵심 개념 2~5개. 개념마다 문서에 실제로 적혀 있을 표기(비슷한 말·줄임말·영문/한글 표기·공문에서 쓰는 말)를 1~5개 넣는다. w는 중요도 1~3 (3=기관·회사·사람·사업 이름처럼 꼭 들어 있어야 할 말, 2=찾는 일·주제, 1=있으면 좋은 말). 찾은 문서의 관련도를 매길 때 쓴다.
+- concepts: 질문 속 핵심 개념 2~5개. 개념마다 문서에 실제로 적혀 있을 표기(비슷한 말·줄임말·영문/한글 표기·공문에서 쓰는 말)를 1~6개 넣는다. 회사·기관 이름은 사용자가 쓴 표기가 틀렸을 수도 있으므로 영문 약자와 한글 읽기(YU↔와이유), 외래어 표기 차이(네트웍스↔네트워크↔네트웍), 법인 표기((주)·주식회사 없이)를 모두 넣는다. w는 중요도 1~3 (3=기관·회사·사람·사업 이름처럼 꼭 들어 있어야 할 말, 2=찾는 일·주제, 1=있으면 좋은 말). 찾은 문서의 관련도를 매길 때 쓴다.
 - queries: 파일 이름이나 문서 본문에서 찾을 낱말 묶음 3~8개. 한 묶음 안 낱말은 모두 들어 있어야 찾히므로 묶음마다 1~3낱말로 짧게 쓴다. 묶음끼리는 '또는'이다. 핵심 개념 둘을 짝지은 묶음을 먼저 쓰고, 기관·회사·사업 이름처럼 드문 말은 그 말 하나로 된 묶음도 넣는다. 흔한 말(대표, 보고, 계획 등) 하나만으로 된 묶음은 넣지 않는다. 조사, '파일·문서·자료·찾아줘·진행했던' 같은 말, 날짜·종류·확장자를 뜻하는 말은 넣지 않는다. 낱말이 없으면 [].
 - ext: 확장자(점 없이 소문자). 한글=hwp,hwpx / 엑셀=xlsx,xls / 파워포인트·발표자료=pptx,ppt / 워드=docx,doc / PDF=pdf. 문서 형식을 말하지 않았으면 [].
 - kind: 확장자 대신 종류만 말했을 때 doc, image, video, audio, archive, folder 가운데 하나. 공문·보고서·보고자료·기안·계획서·회의록처럼 문서를 말하면 "doc". 아니면 "".
@@ -517,5 +572,13 @@ mod tests {
         assert_eq!(p.concepts[0].words, vec!["YU네트웍스", "와이유네트웍스"]);
         assert_eq!((p.concepts[0].w, p.concepts[1].w, p.concepts[2].w), (3, 3, 2));
         assert_eq!(p.kind, Kind::Doc);
+        // 이름 낱말은 다른 표기 묶음과 비슷한 글자 찾기가 뒤에 붙음 (앞쪽은 queries 차례 그대로)
+        let v = p.variants();
+        assert_eq!(&v[..2], &["YU네트웍스 겸직 kind:doc".to_string(), "YU네트웍스 kind:doc".to_string()]);
+        assert!(v.contains(&"yu네트워크 kind:doc".to_string()), "{v:?}");
+        assert!(!v.contains(&"yu네트웍스 kind:doc".to_string()), "이미 있는 표기는 다시 넣지 않음: {v:?}");
+        assert!(v.contains(&"와이유네트워크 kind:doc".to_string()), "{v:?}");
+        assert!(v.contains(&"~yu네트웍스 kind:doc".to_string()) && v.contains(&"~와이유네트웍스 kind:doc".to_string()), "{v:?}");
+        assert!(p.spell_extra().len() <= 10 && p.fuzzy_words().len() <= 4);
     }
 }

@@ -2000,15 +2000,33 @@ impl Engine {
 
     /// AI로 찾기 — 낱말 묶음마다 따로 찾아 합침 (같은 파일은 한 줄로, 여러 묶음에 걸리면 위로)
     fn run_variants(&self, req: &SearchReq, rx: &Receiver<SearchReq>, t0: Instant) {
-        let qs: Vec<Query> = req.variants.iter().map(|v| Query::parse(v, false)).collect();
+        // `~낱말 …조건` 은 이름만 비슷한 글자로 찾는 묶음 (자연어 검색의 회사·기관 이름)
+        let (fuzzy_v, plain_v): (Vec<&String>, Vec<&String>) = req.variants.iter().partition(|v| v.starts_with('~'));
+        // 낱말 하나 묶음은 띄어쓰기·붙임표가 달라도 맞게 (YU 네트워크 = yu네트워크)
+        let qs: Vec<Query> = plain_v
+            .iter()
+            .map(|v| Query::parse(v, v.split_whitespace().filter(|w| !w.contains(':')).count() == 1))
+            .collect();
+        // 조건이 같은 것끼리 모아 이름을 한 번만 훑음 (패턴 여러 개를 한꺼번에)
+        let mut fz: Vec<(String, Vec<crate::fuzzy::Pattern>)> = Vec::new();
+        for v in &fuzzy_v {
+            let mut it = v[1..].splitn(2, ' ');
+            let (Some(w), cond) = (it.next(), it.next().unwrap_or("").to_string()) else { continue };
+            let Some(pat) = crate::fuzzy::Pattern::new(w) else { continue };
+            match fz.iter_mut().find(|(c, _)| *c == cond) {
+                Some((_, ps)) => ps.push(pat),
+                None => fz.push((cond, vec![pat])),
+            }
+        }
+        let Some(first) = qs.first() else { return };
         let now = now_secs() as u32;
         let changes = self.changes.load(Ordering::Relaxed);
         let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
         // 조건은 묶음마다 같음 — 첫 묶음 것으로 (내용 결과 거르기에도 씀)
-        let eff = req.filter.merged(&qs[0]);
+        let eff = req.filter.merged(first);
         // 형광펜: 묶음들의 낱말 모두
         let mut words: Vec<&str> = Vec::new();
-        for v in &req.variants {
+        for v in &plain_v {
             for w in v.split_whitespace().filter(|w| !w.contains(':')) {
                 if !words.contains(&w) {
                     words.push(w);
@@ -2048,6 +2066,19 @@ impl Engine {
                             e.score = e.score.max(h.score) + 30;
                             e.m |= h.m;
                         }
+                        None => {
+                            at.insert((h.slot, h.idx), hits.len());
+                            hits.push(h);
+                        }
+                    }
+                }
+            }
+            // 비슷한 글자로 이름 찾기 — 이미 걸린 것은 점수만 조금 더함
+            for (cond, pats) in &fz {
+                let cq = Query::parse(cond, false);
+                for h in search::search_fuzzy_names(&segs, pats, &cq, &req.filter, now) {
+                    match at.get(&(h.slot, h.idx)) {
+                        Some(&k) => hits[k].score += 10,
                         None => {
                             at.insert((h.slot, h.idx), hits.len());
                             hits.push(h);

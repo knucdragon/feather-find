@@ -720,6 +720,30 @@ impl App {
                 x = br.right() + 6.0;
             }
         }
+        // 다른 표기·비슷한 글자로도 찾는다는 표시 (마우스를 올리면 목록)
+        if let Some(plan) = &plan {
+            let extra = plan.spell_extra();
+            let fz = plan.fuzzy_words();
+            if (!extra.is_empty() || !fz.is_empty()) && x < room - 60.0 {
+                let label = if extra.is_empty() { "비슷한 글자도".to_string() } else { format!("다른 표기 +{}", extra.len()) };
+                let lg = ui.painter().layout_no_wrap(label, theme::body(12.5), p.text2);
+                let br = Rect::from_min_size(egui::pos2(x, cy - 13.0), Vec2::new(lg.size().x + 20.0, 26.0));
+                ui.painter().rect_filled(br, 13, p.bg);
+                ui.painter().rect_stroke(br, 13, Stroke::new(1.0, p.line), StrokeKind::Inside);
+                ui.painter().galley(egui::pos2(br.left() + 10.0, cy - lg.size().y / 2.0), lg, p.text2);
+                let mut tip = String::new();
+                if !extra.is_empty() {
+                    tip.push_str(&format!("이 표기로도 함께 찾음: {}", extra.join(", ")));
+                }
+                if !fz.is_empty() {
+                    if !tip.is_empty() {
+                        tip.push('\n');
+                    }
+                    tip.push_str(&format!("파일 이름이 조금 달라도(오타·받침·외래어 표기) 비슷한 글자로 찾음: {}", fz.join(", ")));
+                }
+                ui.interact(br, ui.scope_id().with("ask-spell"), Sense::hover()).on_hover_text(tip);
+            }
+        }
         if let Some(k) = toggle_only {
             if let Some(run) = self.ask.as_mut() {
                 run.only = if run.only == Some(k) { None } else { Some(k) };

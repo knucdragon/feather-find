@@ -6,6 +6,7 @@ mod cond;
 mod content;
 mod engine;
 mod fold;
+mod fuzzy;
 mod usage;
 mod editors;
 mod index;

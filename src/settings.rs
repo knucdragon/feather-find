@@ -58,6 +58,8 @@ pub struct Settings {
     pub ai_mode: bool,
     /// ChatGPT 플랜 사용 첫 안내를 봄
     pub ai_welcomed: bool,
+    /// AI 2단계 — 위쪽 후보 문서의 이름·본문 일부까지 ChatGPT에 보내 가장 맞는 파일을 고름 (문서 일부가 밖으로 나가므로 기본은 끔)
+    pub ai_rerank: bool,
     /// 고속 색인(NTFS 직접 읽기) — 관리자 승인을 한 번 받아 도우미를 설치함
     pub fast_index: bool,
     pub theme: Theme,
@@ -108,6 +110,7 @@ impl Default for Settings {
             ocr: true,
             ai_mode: false,
             ai_welcomed: false,
+            ai_rerank: false,
             fast_index: false,
             theme: Theme::System,
             view: ViewMode::List,

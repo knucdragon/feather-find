@@ -92,6 +92,10 @@ pub struct App {
     ai_note: Option<crate::ai::AiError>,
     /// 첫 로그인 안내 창
     ai_welcome: bool,
+    /// 2단계를 켤지 묻는 창
+    rr_confirm: bool,
+    /// AI가 고른 파일을 맨 위로 올린 결과 (원래 결과 주소, 바꾼 결과)
+    picks_view: Option<(usize, Arc<SearchRes>)>,
     query: String,
     sent: Option<(SentKey, u64)>,
     seq: u64,
@@ -183,6 +187,8 @@ impl App {
             ask: None,
             ai_note: None,
             ai_welcome: false,
+            rr_confirm: false,
+            picks_view: None,
             eng,
             // 개발·시험용: 시작할 때 검색어 채우기
             query: std::env::var("FF_QUERY").unwrap_or_default(),
@@ -1297,6 +1303,10 @@ impl App {
         let ny = inner.top() + 10.0;
         ui.painter().galley(egui::pos2(x0, ny), ng.clone(), p.text);
         let mut bx = x0 + ng.size().x + 10.0;
+        let pick = if recent { None } else { self.pick_of(h) };
+        if let Some((n, _)) = &pick {
+            bx = badge(ui, egui::pos2(bx, ny + ng.size().y / 2.0), &format!("AI 추천 {n}"), p.accent_soft, p.accent);
+        }
         if !recent {
             let both = h.m & M_NAME != 0 && h.m & M_CONTENT != 0;
             let ocr = c.as_ref().map(|c| c.src == crate::content::src::OCR).unwrap_or(false);
@@ -1315,7 +1325,14 @@ impl App {
             }
         }
         if row.offline {
-            badge(ui, egui::pos2(bx, ny + ng.size().y / 2.0), "연결 안 됨", p.danger_soft, p.danger);
+            bx = badge(ui, egui::pos2(bx, ny + ng.size().y / 2.0), "연결 안 됨", p.danger_soft, p.danger);
+        }
+        // AI가 고른 까닭 (남은 자리에)
+        if let Some((_, why)) = pick.as_ref().filter(|(_, w)| !w.is_empty()) {
+            if right - bx > 80.0 {
+                let wg = ui.painter().layout_job(single_line(why, theme::body(12.5), p.accent, right - bx, false));
+                ui.painter().galley(egui::pos2(bx + 2.0, ny + (ng.size().y - wg.size().y) / 2.0), wg, p.accent);
+            }
         }
         // 2줄: 위치 (빵 부스러기)
         let crumbs = crumb(&row.dir);
@@ -1437,9 +1454,14 @@ impl App {
         let nh = g.size().y;
         ui.painter().galley(egui::pos2(x0 + 46.0, y + ((34.0 - nh) / 2.0).max(0.0)), g, p.text);
         y += nh.max(34.0) + 10.0;
-        // 표시: 어떻게 맞았는지·클라우드·연결 안 됨
+        // 표시: AI 추천·어떻게 맞았는지·클라우드·연결 안 됨
         let mut bx = x0;
         let mut any = false;
+        let pick = if recent { None } else { self.pick_of(&h) };
+        if let Some((n, _)) = &pick {
+            bx = badge(ui, egui::pos2(bx, y + 10.0), &format!("AI 추천 {n}"), p.accent_soft, p.accent);
+            any = true;
+        }
         if let Some(t) = if recent { None } else { self.match_label(&h) } {
             let bg = if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) };
             bx = badge(ui, egui::pos2(bx, y + 10.0), t, bg, p.ok);
@@ -1458,6 +1480,14 @@ impl App {
         }
         if any {
             y += 30.0;
+        }
+        if let Some((_, why)) = pick.as_ref().filter(|(_, w)| !w.is_empty()) {
+            let mut job = LayoutJob::simple(format!("AI가 고른 까닭 · {why}"), theme::body(13.0), p.accent, w);
+            job.wrap.max_rows = 3;
+            let g = ui.painter().layout_job(job);
+            let gh = g.size().y;
+            ui.painter().galley(egui::pos2(x0, y), g, p.accent);
+            y += gh + 12.0;
         }
         // 바로 하기 단추
         let mut bx = x0;
@@ -1609,16 +1639,26 @@ impl App {
         let is_dir = row.flags & fl::DIR != 0;
         let mut x = rect.left();
         self.icons.paint(ui, icons::for_file(&row.name, is_dir), Rect::from_center_size(egui::pos2(x + 28.0, cy), Vec2::splat(18.0)));
-        // 이름 + (내용으로 맞았으면) 작은 표시
+        // 이름 + (AI가 골랐으면·내용으로 맞았으면) 작은 표시
+        let pick = self.pick_of(h);
+        let pick_g = pick.as_ref().map(|(n, _)| ui.painter().layout_no_wrap(format!("AI 추천 {n}"), theme::bold(10.5), p.accent));
         let tag = self.match_label(h);
         let tag_g = tag.map(|t| ui.painter().layout_no_wrap(t.to_string(), theme::bold(10.5), p.ok));
-        let tag_w = tag_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0) + if row.offline { 70.0 } else { 0.0 };
+        let tag_w = tag_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0)
+            + pick_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0)
+            + if row.offline { 70.0 } else { 0.0 };
         let marks = self.name_marks(&row.name);
         let nj = marked_job(&row.name, &marks, theme::body(13.5), theme::bold(13.5), p.text, p.accent, None, (cols[0] - 52.0 - tag_w).max(60.0));
         let g = ui.painter().layout_job(nj);
         let nw = g.size().x;
         ui.painter().galley(egui::pos2(x + 44.0, cy - g.size().y / 2.0), g, p.text);
         let mut bx = x + 44.0 + nw + 8.0;
+        if let Some(pg) = pick_g {
+            let br = Rect::from_min_size(egui::pos2(bx, cy - 9.0), Vec2::new(pg.size().x + 12.0, 18.0));
+            ui.painter().rect_filled(br, 9, p.accent_soft);
+            ui.painter().galley(egui::pos2(br.left() + 6.0, cy - pg.size().y / 2.0), pg, p.accent);
+            bx = br.right() + 6.0;
+        }
         if let Some(tg) = tag_g {
             let br = Rect::from_min_size(egui::pos2(bx, cy - 9.0), Vec2::new(tg.size().x + 12.0, 18.0));
             let bg = if p.dark { Color32::from_rgb(0x1E, 0x3A, 0x2C) } else { Color32::from_rgb(0xE5, 0xF8, 0xEE) };
@@ -1639,8 +1679,11 @@ impl App {
         if !is_dir {
             ui.painter().text(egui::pos2(x + cols[3] - 14.0, cy), Align2::RIGHT_CENTER, fmt::size(row.size), theme::body(12.5), p.text2);
         }
-        // 미리 보기 창이 없을 때만 마우스를 올리면 앞뒤 문장·그림
+        // 미리 보기 창이 없을 때만 마우스를 올리면 앞뒤 문장·그림 (AI가 골랐으면 고른 까닭)
         let resp = match self.content_of(h).cloned() {
+            _ if !self.pane_on && pick.as_ref().is_some_and(|(_, why)| !why.is_empty()) => {
+                resp.on_hover_text(format!("AI가 고른 까닭: {}", pick.as_ref().map(|(_, w)| w.as_str()).unwrap_or("")))
+            }
             Some(c) if !self.pane_on => {
                 if c.src == crate::content::src::OCR && thumbs::can_preview(&row.name) {
                     let needles = thumbs::needles_from(&c.snippet, &c.marks);
@@ -1720,7 +1763,7 @@ impl App {
 
     fn keys(&mut self, ctx: &egui::Context) {
         // 조건·고르기 창이 떠 있으면 Esc 는 그 창만 닫고, 글자·Enter 는 그 창의 칸으로
-        if self.popup_open || self.ai_welcome {
+        if self.popup_open || self.ai_welcome || self.rr_confirm {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::A)) {
@@ -2466,12 +2509,14 @@ impl eframe::App for App {
         }
         let old = self.res.clone();
         self.res = self.eng.result();
+        self.apply_picks();
         self.keep_selection(old);
         if self.page == Page::Search {
             self.maybe_search(now_t);
         }
         self.popup_open = egui::Popup::is_any_open(&ctx);
         self.poll_ask(&ctx);
+        self.maybe_rerank(&ctx);
         let p = self.pal;
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, p.bg);
@@ -2497,6 +2542,7 @@ impl eframe::App for App {
             }
         }
         self.ai_welcome_modal(&ctx);
+        self.rerank_confirm_modal(&ctx);
         self.keys(&ctx);
         self.resize_edges(ui);
         // 잠깐 알림

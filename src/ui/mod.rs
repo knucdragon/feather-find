@@ -94,8 +94,10 @@ pub struct App {
     ai_welcome: bool,
     /// 2단계를 켤지 묻는 창
     rr_confirm: bool,
-    /// AI가 고른 파일을 맨 위로 올린 결과 (원래 결과 주소, 바꾼 결과)
-    picks_view: Option<(usize, Arc<SearchRes>)>,
+    /// 관련도 순으로 다시 줄 세운 결과 (원래 결과 주소, 바꾼 결과)
+    rel_view: Option<(usize, Arc<SearchRes>)>,
+    /// 자연어 검색 빛이 한 바퀴 돌기 시작한 때 (egui 시각)
+    glow_t0: f64,
     query: String,
     sent: Option<(SentKey, u64)>,
     seq: u64,
@@ -188,7 +190,8 @@ impl App {
             ai_note: None,
             ai_welcome: false,
             rr_confirm: false,
-            picks_view: None,
+            rel_view: None,
+            glow_t0: 0.0,
             eng,
             // 개발·시험용: 시작할 때 검색어 채우기
             query: std::env::var("FF_QUERY").unwrap_or_default(),
@@ -555,8 +558,8 @@ impl App {
             self.focus_search = true;
         }
         cresp.on_hover_text(if on { "문서 안 글자까지 찾는 중 — 누르면 파일 이름만" } else { "누르면 문서 안 글자까지 찾음" });
-        // AI 질문 켜고 끄기
-        let ask_w = 98.0;
+        // 자연어 검색 켜고 끄기
+        let ask_w = 136.0;
         let ask_chip = Rect::from_center_size(egui::pos2(chip.left() - 8.0 - ask_w / 2.0, cy), Vec2::new(ask_w, 34.0));
         self.ask_chip(ui, ask_chip);
         // 가운데 검색창
@@ -572,15 +575,22 @@ impl App {
         let p = self.pal;
         let id = egui::Id::unique("search-box");
         let focused = ui.ctx().memory(|m| m.has_focus(id));
-        ui.painter().rect_filled(r, 21, if focused { p.bg } else { p.bg_bar });
-        if focused {
-            ui.painter().rect_stroke(r, 21, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        if self.ask_mode {
+            // 자연어 검색: 영남대 색 빛이 검색창을 감쌈
+            self.paint_glow_under(ui, r, 21.0);
+            ui.painter().rect_filled(r, 21, p.bg);
+            self.paint_glow_border(ui, r.shrink(0.9), 20.0);
+        } else {
+            ui.painter().rect_filled(r, 21, if focused { p.bg } else { p.bg_bar });
+            if focused {
+                ui.painter().rect_stroke(r, 21, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+            }
         }
         self.icons.paint(ui, if self.ask_mode { "2728" } else { "1F50D" }, Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), Vec2::splat(19.0)));
         let has = !self.query.is_empty();
         let text_rect = Rect::from_min_max(egui::pos2(r.left() + 44.0, r.top() + 4.0), egui::pos2(r.right() - if has { 40.0 } else { 16.0 }, r.bottom() - 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let hint_text = if self.ask_mode { "무엇을 찾을지 물어보세요 — 예: 작년 가을에 만든 투자심의 발표자료 (Enter)" } else { "파일 이름이나 문서 속 글자를 찾아보세요" };
+        let hint_text = if self.ask_mode { "말로 찾아보세요 — 예: 작년 가을 투자심의 때 올린 발표자료 (Enter)" } else { "파일 이름이나 문서 속 글자를 찾아보세요" };
         let hint = egui::RichText::new(hint_text).color(p.text3).font(theme::body(15.5));
         let te = egui::TextEdit::singleline(&mut self.query)
             .id(id)
@@ -602,7 +612,7 @@ impl App {
         }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             let m = ui.input(|i| i.modifiers);
-            // AI 질문: 새 질문이면 묻고, 같은 질문이면 고른 파일 열기
+            // 자연어 검색: 새 질문이면 묻고, 같은 질문이면 고른 파일 열기
             let asked = self.ask.as_ref().map(|r| r.question == self.query.trim()).unwrap_or(false);
             if self.ask_mode && !asked && !self.query.trim().is_empty() {
                 self.start_ask(ui.ctx());
@@ -1303,9 +1313,10 @@ impl App {
         let ny = inner.top() + 10.0;
         ui.painter().galley(egui::pos2(x0, ny), ng.clone(), p.text);
         let mut bx = x0 + ng.size().x + 10.0;
-        let pick = if recent { None } else { self.pick_of(h) };
-        if let Some((n, _)) = &pick {
-            bx = badge(ui, egui::pos2(bx, ny + ng.size().y / 2.0), &format!("AI 추천 {n}"), p.accent_soft, p.accent);
+        let rel = if recent { None } else { self.rel_of(&row.path) };
+        if let Some((v, _, _)) = &rel {
+            let (bg, fg) = self.rel_colors(*v);
+            bx = badge(ui, egui::pos2(bx, ny + ng.size().y / 2.0), &rel_text(*v), bg, fg);
         }
         if !recent {
             let both = h.m & M_NAME != 0 && h.m & M_CONTENT != 0;
@@ -1327,8 +1338,8 @@ impl App {
         if row.offline {
             bx = badge(ui, egui::pos2(bx, ny + ng.size().y / 2.0), "연결 안 됨", p.danger_soft, p.danger);
         }
-        // AI가 고른 까닭 (남은 자리에)
-        if let Some((_, why)) = pick.as_ref().filter(|(_, w)| !w.is_empty()) {
+        // AI가 본 까닭 (남은 자리에)
+        if let Some((_, _, why)) = rel.as_ref().filter(|(_, _, w)| !w.is_empty()) {
             if right - bx > 80.0 {
                 let wg = ui.painter().layout_job(single_line(why, theme::body(12.5), p.accent, right - bx, false));
                 ui.painter().galley(egui::pos2(bx + 2.0, ny + (ng.size().y - wg.size().y) / 2.0), wg, p.accent);
@@ -1454,12 +1465,13 @@ impl App {
         let nh = g.size().y;
         ui.painter().galley(egui::pos2(x0 + 46.0, y + ((34.0 - nh) / 2.0).max(0.0)), g, p.text);
         y += nh.max(34.0) + 10.0;
-        // 표시: AI 추천·어떻게 맞았는지·클라우드·연결 안 됨
+        // 표시: 관련도·어떻게 맞았는지·클라우드·연결 안 됨
         let mut bx = x0;
         let mut any = false;
-        let pick = if recent { None } else { self.pick_of(&h) };
-        if let Some((n, _)) = &pick {
-            bx = badge(ui, egui::pos2(bx, y + 10.0), &format!("AI 추천 {n}"), p.accent_soft, p.accent);
+        let rel = if recent { None } else { self.rel_of(&row.path) };
+        if let Some((v, _, _)) = &rel {
+            let (bg, fg) = self.rel_colors(*v);
+            bx = badge(ui, egui::pos2(bx, y + 10.0), &rel_text(*v), bg, fg);
             any = true;
         }
         if let Some(t) = if recent { None } else { self.match_label(&h) } {
@@ -1481,8 +1493,8 @@ impl App {
         if any {
             y += 30.0;
         }
-        if let Some((_, why)) = pick.as_ref().filter(|(_, w)| !w.is_empty()) {
-            let mut job = LayoutJob::simple(format!("AI가 고른 까닭 · {why}"), theme::body(13.0), p.accent, w);
+        if let Some((_, _, why)) = rel.as_ref().filter(|(_, _, w)| !w.is_empty()) {
+            let mut job = LayoutJob::simple(format!("AI가 본 까닭 · {why}"), theme::body(13.0), self.rel_colors(100.0).1, w);
             job.wrap.max_rows = 3;
             let g = ui.painter().layout_job(job);
             let gh = g.size().y;
@@ -1639,13 +1651,14 @@ impl App {
         let is_dir = row.flags & fl::DIR != 0;
         let mut x = rect.left();
         self.icons.paint(ui, icons::for_file(&row.name, is_dir), Rect::from_center_size(egui::pos2(x + 28.0, cy), Vec2::splat(18.0)));
-        // 이름 + (AI가 골랐으면·내용으로 맞았으면) 작은 표시
-        let pick = self.pick_of(h);
-        let pick_g = pick.as_ref().map(|(n, _)| ui.painter().layout_no_wrap(format!("AI 추천 {n}"), theme::bold(10.5), p.accent));
-        let tag = self.match_label(h);
+        // 이름 + (내용으로 맞았으면) 작은 표시, 이름 칸 오른쪽 끝에 관련도
+        let rel = if self.res.as_ref().is_some_and(|r| r.recent) { None } else { self.rel_of(&row.path) };
+        let rel_g = rel.as_ref().map(|(v, _, _)| ui.painter().layout_no_wrap(rel_text(*v), theme::bold(11.0), self.rel_colors(*v).1));
+        // 관련도를 보일 때는 '제목·내용' 표시를 빼 이름 자리를 넓힘 (미리 보기 창·카드에는 그대로)
+        let tag = if rel.is_some() { None } else { self.match_label(h) };
         let tag_g = tag.map(|t| ui.painter().layout_no_wrap(t.to_string(), theme::bold(10.5), p.ok));
         let tag_w = tag_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0)
-            + pick_g.as_ref().map(|g| g.size().x + 16.0).unwrap_or(0.0)
+            + rel_g.as_ref().map(|g| g.size().x + 26.0).unwrap_or(0.0)
             + if row.offline { 70.0 } else { 0.0 };
         let marks = self.name_marks(&row.name);
         let nj = marked_job(&row.name, &marks, theme::body(13.5), theme::bold(13.5), p.text, p.accent, None, (cols[0] - 52.0 - tag_w).max(60.0));
@@ -1653,11 +1666,15 @@ impl App {
         let nw = g.size().x;
         ui.painter().galley(egui::pos2(x + 44.0, cy - g.size().y / 2.0), g, p.text);
         let mut bx = x + 44.0 + nw + 8.0;
-        if let Some(pg) = pick_g {
-            let br = Rect::from_min_size(egui::pos2(bx, cy - 9.0), Vec2::new(pg.size().x + 12.0, 18.0));
-            ui.painter().rect_filled(br, 9, p.accent_soft);
-            ui.painter().galley(egui::pos2(br.left() + 6.0, cy - pg.size().y / 2.0), pg, p.accent);
-            bx = br.right() + 6.0;
+        if let (Some(rg), Some((v, ai, _))) = (rel_g, rel.as_ref()) {
+            let (bg, fg) = self.rel_colors(*v);
+            let br = Rect::from_min_size(egui::pos2(x + cols[0] - 10.0 - rg.size().x - 14.0, cy - 10.0), Vec2::new(rg.size().x + 14.0, 20.0));
+            ui.painter().rect_filled(br, 10, bg);
+            if *ai {
+                // AI가 매긴 것은 테두리로
+                ui.painter().rect_stroke(br, 10, Stroke::new(1.0, fg.gamma_multiply(0.6)), StrokeKind::Inside);
+            }
+            ui.painter().galley(egui::pos2(br.left() + 7.0, cy - rg.size().y / 2.0), rg, fg);
         }
         if let Some(tg) = tag_g {
             let br = Rect::from_min_size(egui::pos2(bx, cy - 9.0), Vec2::new(tg.size().x + 12.0, 18.0));
@@ -1679,10 +1696,10 @@ impl App {
         if !is_dir {
             ui.painter().text(egui::pos2(x + cols[3] - 14.0, cy), Align2::RIGHT_CENTER, fmt::size(row.size), theme::body(12.5), p.text2);
         }
-        // 미리 보기 창이 없을 때만 마우스를 올리면 앞뒤 문장·그림 (AI가 골랐으면 고른 까닭)
+        // 미리 보기 창이 없을 때만 마우스를 올리면 앞뒤 문장·그림 (AI가 관련도를 매겼으면 그 까닭)
         let resp = match self.content_of(h).cloned() {
-            _ if !self.pane_on && pick.as_ref().is_some_and(|(_, why)| !why.is_empty()) => {
-                resp.on_hover_text(format!("AI가 고른 까닭: {}", pick.as_ref().map(|(_, w)| w.as_str()).unwrap_or("")))
+            _ if !self.pane_on && rel.as_ref().is_some_and(|(_, _, why)| !why.is_empty()) => {
+                resp.on_hover_text(format!("AI가 본 까닭: {}", rel.as_ref().map(|(_, _, w)| w.as_str()).unwrap_or("")))
             }
             Some(c) if !self.pane_on => {
                 if c.src == crate::content::src::OCR && thumbs::can_preview(&row.name) {
@@ -1767,7 +1784,7 @@ impl App {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::A)) {
-            self.toggle_ask();
+            self.toggle_ask(ctx.input(|i| i.time));
         }
         let n = self.view_len();
         let page_rows = ((self.view_h / if self.view == ViewMode::Cards { CARD_H } else { ROW_H }) as usize).max(1);
@@ -2509,14 +2526,14 @@ impl eframe::App for App {
         }
         let old = self.res.clone();
         self.res = self.eng.result();
-        self.apply_picks();
+        self.apply_relevance();
         self.keep_selection(old);
         if self.page == Page::Search {
             self.maybe_search(now_t);
         }
         self.popup_open = egui::Popup::is_any_open(&ctx);
         self.poll_ask(&ctx);
-        self.maybe_rerank(&ctx);
+        self.maybe_score(&ctx);
         let p = self.pal;
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, p.bg);
@@ -2783,4 +2800,9 @@ fn list_cols(w: f32, name_frac: f32) -> [f32; 4] {
     let flex = (w - DATE_W - SIZE_W).max(260.0);
     let name = (flex * name_frac.clamp(0.2, 0.8)).max(140.0).min(flex - 80.0);
     [name, flex - name, DATE_W, SIZE_W]
+}
+
+/// 관련도 표시 글 (소수 첫째 자리)
+fn rel_text(v: f32) -> String {
+    format!("관련도 {v:.1}%")
 }

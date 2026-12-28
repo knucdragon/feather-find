@@ -221,6 +221,11 @@ fn normalize_fast(text: &str, out: &mut Vec<u8>) {
     out.truncate(w);
 }
 
+/// 본문을 내용 검색과 같은 방식으로 (띄어쓰기·붙임표 뺀 소문자) — 관련도 계산에 씀
+pub fn normalize(text: &str, out: &mut Vec<u8>) {
+    normalize_fast(text, out);
+}
+
 /// 본문에 검색어가 모두 있으면 나온 횟수 (앞뒤 문장은 만들지 않음 — 빠름)
 pub fn verify_count(text: &str, terms: &[Vec<u8>], buf: &mut Vec<u8>) -> Option<u32> {
     normalize_fast(text, buf);

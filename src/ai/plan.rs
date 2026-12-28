@@ -3,13 +3,23 @@
 //! - 바로 해석(AI 없이): 날짜(작년·지난달·가을·2025년 3월)·종류(한글·엑셀·사진) 낱말을 조건으로 바꾸고 나머지 낱말로 찾음
 //! - AI 해석: ChatGPT가 비슷한 말·줄임말까지 넣은 '낱말 묶음' 여러 개와 조건을 JSON으로 줌
 //! - 계획은 '낱말 묶음마다 하나씩 검색해 합치기' — 묶음 안 낱말은 모두(그리고), 묶음끼리는 하나라도(또는)
+//! - 개념(같은 뜻 표기 여러 개 + 중요도)은 찾은 파일마다 관련도(%)를 매길 때 씀
 
 use crate::cond;
 use crate::query::Kind;
 use serde_json::Value;
 
+/// 질문 속 개념 하나 — 같은 뜻 표기들과 중요도(1~3)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Concept {
+    pub words: Vec<String>,
+    pub w: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
+    /// 질문 속 개념 (관련도 계산용)
+    pub concepts: Vec<Concept>,
     /// 낱말 묶음 (묶음 안은 모두 들어 있어야, 묶음끼리는 하나만 맞아도)
     pub queries: Vec<String>,
     pub exts: Vec<String>,
@@ -100,6 +110,8 @@ const STOP: &[&str] = &[
     "관한", "대한", "했던", "한", "하던", "만든", "만들었던", "쓴", "썼던", "작성한", "작성했던", "받은", "받았던", "보낸",
     "보냈던", "정리한", "올린", "내가", "제가", "우리", "나", "내", "저번", "저번에", "예전", "예전에", "전에", "때", "쯤",
     "정도", "및", "그리고", "혹은", "또는", "에", "의", "중", "중에", "뭐", "뭐였지", "있는", "보여줘", "알려줘", "열어줘",
+    "진행한", "진행했던", "진행하던", "처리한", "처리했던", "했었던", "되었던", "됐던", "된", "하는", "할", "주세요", "부탁해",
+    "내용", "건", "등", "같은", "비슷한",
 ];
 
 /// 낱말 끝에서 떼는 조사 (긴 것부터)
@@ -264,9 +276,15 @@ pub fn local(question: &str, now: u64) -> Plan {
     plan.exts = exts.iter().map(|s| s.to_string()).collect();
     plan.date = date_text(&d, ty, tm, now);
     if !words.is_empty() {
-        // 바로 해석은 낱말을 모두(그리고) 한 묶음으로 — 너무 많으면 앞의 넷만
+        // 바로 해석: 낱말을 모두(그리고) 한 묶음 + 낱말 하나씩 (자연어 검색은 관련도로 줄 세움) — 앞의 넷만
         words.truncate(4);
         plan.queries.push(words.join(" "));
+        if words.len() > 1 {
+            for w in &words {
+                plan.queries.push(w.clone());
+            }
+        }
+        plan.concepts = words.iter().map(|w| Concept { words: vec![w.clone()], w: 2 }).collect();
     }
     plan
 }
@@ -315,22 +333,26 @@ pub fn instructions(now: u64) -> String {
     let (y, m, dd) = cond::ymd(today);
     let wd = ["월", "화", "수", "목", "금", "토", "일"][cond::weekday(today) as usize];
     format!(
-        r#"너는 윈도 PC 파일 검색기 '깃털파인더'의 검색 도우미다. 사용자가 찾고 싶은 파일을 말하면, 검색 계획 JSON 하나만 답한다. 설명 문장이나 코드 블록 표시 없이 JSON만 쓴다.
+        r#"너는 윈도 PC 파일 검색기 '깃털파인더'의 자연어 검색 도우미다. 사용자가 찾고 싶은 문서를 말로 설명하면, 검색 계획 JSON 하나만 답한다. 설명 문장이나 코드 블록 표시 없이 JSON만 쓴다.
 오늘은 {y}년 {m}월 {dd}일 {wd}요일이다.
 
 JSON 모양:
-{{"queries":["낱말 묶음", ...], "ext":["확장자", ...], "kind":"", "date":"", "size":"", "note":""}}
+{{"concepts":[{{"words":["같은 뜻 표기", ...],"w":중요도}}, ...], "queries":["낱말 묶음", ...], "ext":["확장자", ...], "kind":"", "date":"", "size":"", "note":""}}
 
 규칙:
-- queries: 파일 이름이나 문서 본문에 실제로 적혀 있을 낱말 묶음 1~5개. 한 묶음 안 낱말은 모두 들어 있어야 찾히므로 묶음마다 1~3낱말로 짧게 쓴다. 묶음끼리는 '또는'이다. 비슷한 말·줄임말·영문 표기·띄어쓰기가 다른 표기는 서로 다른 묶음으로 나눈다. 조사, '파일·문서·자료·찾아줘' 같은 말, 날짜·종류·확장자를 뜻하는 말은 넣지 않는다. 낱말이 없으면 [].
+- concepts: 질문 속 핵심 개념 2~5개. 개념마다 문서에 실제로 적혀 있을 표기(비슷한 말·줄임말·영문/한글 표기·공문에서 쓰는 말)를 1~5개 넣는다. w는 중요도 1~3 (3=기관·회사·사람·사업 이름처럼 꼭 들어 있어야 할 말, 2=찾는 일·주제, 1=있으면 좋은 말). 찾은 문서의 관련도를 매길 때 쓴다.
+- queries: 파일 이름이나 문서 본문에서 찾을 낱말 묶음 3~8개. 한 묶음 안 낱말은 모두 들어 있어야 찾히므로 묶음마다 1~3낱말로 짧게 쓴다. 묶음끼리는 '또는'이다. 핵심 개념 둘을 짝지은 묶음을 먼저 쓰고, 기관·회사·사업 이름처럼 드문 말은 그 말 하나로 된 묶음도 넣는다. 흔한 말(대표, 보고, 계획 등) 하나만으로 된 묶음은 넣지 않는다. 조사, '파일·문서·자료·찾아줘·진행했던' 같은 말, 날짜·종류·확장자를 뜻하는 말은 넣지 않는다. 낱말이 없으면 [].
 - ext: 확장자(점 없이 소문자). 한글=hwp,hwpx / 엑셀=xlsx,xls / 파워포인트·발표자료=pptx,ppt / 워드=docx,doc / PDF=pdf. 문서 형식을 말하지 않았으면 [].
-- kind: 확장자 대신 종류만 말했을 때 doc, image, video, audio, archive, folder 가운데 하나. 아니면 "".
+- kind: 확장자 대신 종류만 말했을 때 doc, image, video, audio, archive, folder 가운데 하나. 공문·보고서·보고자료·기안·계획서·회의록처럼 문서를 말하면 "doc". 아니면 "".
 - date: 파일을 고친 때. YYYY.M.D~YYYY.M.D, YYYY.M~YYYY.M, YYYY.M, YYYY 가운데 하나로 쓴다. 봄=3~5월, 여름=6~8월, 가을=9~11월, 겨울=12~다음 해 2월. 해를 말하지 않으면 오늘을 기준으로 가장 가까운 지난 때로 본다. 언급이 없으면 "".
 - size: 크기를 말했을 때만 (예: >10mb, <1mb, 1mb~10mb). 아니면 "".
 - note: 무엇을 찾는지 한국어로 20자 안팎.
 
 예) 질문: 작년 가을에 만든 투자심의 발표자료
-{{"queries":["투자심의","투자 심의위원회","투심"],"ext":["pptx","ppt","pdf"],"kind":"","date":"{py}.9~{py}.11","size":"","note":"{py}년 가을 투자심의 발표자료"}}"#,
+{{"concepts":[{{"words":["투자심의","투자 심의위원회","투심"],"w":3}}],"queries":["투자심의","투자 심의위원회","투심"],"ext":["pptx","ppt","pdf"],"kind":"","date":"{py}.9~{py}.11","size":"","note":"{py}년 가을 투자심의 발표자료"}}
+
+예) 질문: 한빛테크 대표 겸직 승인 받았던 공문
+{{"concepts":[{{"words":["한빛테크","한빛 테크","Hanbit Tech"],"w":3}},{{"words":["겸직","겸업","겸임"],"w":3}},{{"words":["대표이사","대표자"],"w":2}},{{"words":["승인","허가","허락"],"w":1}}],"queries":["한빛테크 겸직","Hanbit Tech 겸직","겸직 대표이사","한빛테크 대표이사","한빛테크","Hanbit Tech"],"ext":[],"kind":"doc","date":"","size":"","note":"한빛테크 대표 겸직 승인 공문"}}"#,
         py = y - 1
     )
 }
@@ -344,6 +366,19 @@ pub fn from_ai(text: &str, now: u64) -> Option<Plan> {
     }
     let v: Value = serde_json::from_str(&text[a..=b]).ok()?;
     let mut p = Plan { from_ai: true, ..Default::default() };
+    for c in v["concepts"].as_array().into_iter().flatten() {
+        let mut words: Vec<String> = Vec::new();
+        for w in c["words"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+            let w: String = w.trim().chars().take(30).collect();
+            if !w.is_empty() && !words.contains(&w) && words.len() < 6 {
+                words.push(w);
+            }
+        }
+        let wt = c["w"].as_u64().unwrap_or(2).clamp(1, 3) as u8;
+        if !words.is_empty() && p.concepts.len() < 6 {
+            p.concepts.push(Concept { words, w: wt });
+        }
+    }
     for q in v["queries"].as_array().into_iter().flatten().filter_map(|q| q.as_str()) {
         // 검색어 문법 글자는 뺌 (따옴표·조건·빼기 표시)
         let words: Vec<String> = q
@@ -354,7 +389,7 @@ pub fn from_ai(text: &str, now: u64) -> Option<Plan> {
             .map(|w| w.to_string())
             .collect();
         let s = words.join(" ");
-        if !s.is_empty() && !p.queries.contains(&s) && p.queries.len() < 6 {
+        if !s.is_empty() && !p.queries.contains(&s) && p.queries.len() < 8 {
             p.queries.push(s);
         }
     }
@@ -382,6 +417,17 @@ pub fn from_ai(text: &str, now: u64) -> Option<Plan> {
     if p.queries.is_empty() && !p.has_cond() {
         return None;
     }
+    if p.concepts.is_empty() {
+        // 개념을 안 주면 낱말마다 하나씩
+        for q in &p.queries {
+            for w in q.split_whitespace() {
+                if !p.concepts.iter().any(|c| c.words[0] == w) {
+                    p.concepts.push(Concept { words: vec![w.to_string()], w: 2 });
+                }
+            }
+        }
+        p.concepts.truncate(6);
+    }
     Some(p)
 }
 
@@ -399,7 +445,9 @@ mod tests {
         let n = now();
         let p = local("작년 가을에 고결이랑 한 기술이전 계약서 어디 있지?", n);
         assert_eq!(p.date, "2025.9~2025.11");
-        assert_eq!(p.queries, vec!["고결 기술이전 계약서"]);
+        assert_eq!(p.queries, vec!["고결 기술이전 계약서", "고결", "기술이전", "계약서"]);
+        assert_eq!(p.concepts.len(), 3);
+        assert_eq!(p.concepts[1], Concept { words: vec!["기술이전".into()], w: 2 });
         assert!(p.exts.is_empty() && p.kind == Kind::All);
         let p = local("지난달에 만든 투자심의 발표자료", n);
         assert_eq!(p.date, "지난달");
@@ -447,6 +495,8 @@ mod tests {
         assert_eq!(p.kind, Kind::All);
         assert_eq!(p.date, "2025.9~2025.11");
         assert!(p.from_ai);
+        // 개념을 안 주면 낱말마다
+        assert_eq!(p.concepts.iter().map(|c| c.words[0].as_str()).collect::<Vec<_>>(), vec!["고결", "계약", "기술이전", "SHIFT-R"]);
         let labels = p.cond_labels(n);
         assert_eq!(labels[0], ("날짜", "2025.09.01 ~ 2025.11.30".to_string()));
         // 틀린 날짜·크기는 버림, 아무것도 없으면 계획 없음
@@ -457,5 +507,15 @@ mod tests {
         let p = from_ai(r#"{"queries":[],"kind":"image","date":"2026.12"}"#, n).unwrap();
         assert_eq!(p.variants(), vec!["kind:image date:2026.12"]);
         assert!(instructions(n).contains("2026년 12월 28일 월요일") && instructions(n).contains("\"date\":\"2025.9~2025.11\""));
+        // 개념 읽기 — 중요도는 1~3, 빈 표기는 버림
+        let p = from_ai(
+            r#"{"concepts":[{"words":["YU네트웍스","와이유네트웍스",""],"w":3},{"words":["겸직"],"w":9},{"words":[]},{"words":["대표이사"]}],"queries":["YU네트웍스 겸직","YU네트웍스"],"kind":"doc"}"#,
+            n,
+        )
+        .unwrap();
+        assert_eq!(p.concepts.len(), 3);
+        assert_eq!(p.concepts[0].words, vec!["YU네트웍스", "와이유네트웍스"]);
+        assert_eq!((p.concepts[0].w, p.concepts[1].w, p.concepts[2].w), (3, 3, 2));
+        assert_eq!(p.kind, Kind::Doc);
     }
 }

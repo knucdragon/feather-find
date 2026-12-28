@@ -1,17 +1,27 @@
-//! AI로 찾기 화면 — AI 질문 단추, 질문 줄(AI가 바꾼 조건·낱말 묶음), ChatGPT 로그인, 첫 안내, 설정
+//! 자연어 검색 화면 — 검색창 옆 '자연어 검색' 스위치, 빛나는 검색창 테두리(영남대 UI 색),
+//! 질문 줄(AI가 바꾼 조건·낱말 묶음), 관련도(%), ChatGPT 로그인, 첫 안내, 설정
 //!
-//! 질문을 쓰고 Enter → 바로 해석(날짜·종류)으로 먼저 찾고, ChatGPT 답이 오면 그 계획으로 다시 찾음.
+//! 말로 쓰고 Enter → 바로 해석(날짜·종류)으로 먼저 찾고, ChatGPT 답이 오면 그 계획으로 다시 찾음.
+//! 다 찾으면 위쪽 결과마다 PC 안에서 관련도(%)를 매겨 관련도 순으로 줄 세움.
 //! 1단계는 ChatGPT 에 질문 글만 보냄 (문서 내용은 보내지 않음).
-//! 2단계(설정에서 켤 때만)는 다 찾은 뒤 위쪽 후보의 이름·폴더·본문 일부를 보내 가장 맞는 파일을 골라 맨 위로.
+//! 2단계(설정에서 켤 때만)는 위쪽 후보의 이름·폴더·본문 일부를 보내 AI가 관련도를 매기고 PC 안 관련도와 섞음.
 
 use super::{single_line, theme, toggle_row, App};
-use crate::ai::{self, rerank, AiError, Plan, View};
+use crate::ai::{self, rerank, score, AiError, Plan, View};
 use crate::engine::SearchRes;
 use crate::index::now_secs;
 use crate::search::{Hit, SortBy};
-use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// 영남대학교 UI 전용 색 — YU Blue (PANTONE 281C)
+pub const YU_BLUE: Color32 = Color32::from_rgb(21, 57, 116);
+/// 영남대학교 UI 전용 색 — YU Sky Blue (PANTONE 3125C)
+pub const YU_SKY: Color32 = Color32::from_rgb(0, 170, 202);
+/// 켤 때 빛이 테두리를 한 바퀴 도는 시간 (초)
+const GLOW_INTRO: f64 = 1.4;
 
 /// 질문 줄 높이
 pub const ASK_H: f32 = 44.0;
@@ -26,30 +36,21 @@ pub enum AskStatus {
     Failed(AiError),
 }
 
-/// AI가 고른 파일을 결과에서 다시 찾는 열쇠
-#[derive(Clone, Debug)]
-pub struct PickKey {
-    pub slot: u16,
-    pub idx: u32,
-    /// 그때 색인 세대 (바뀌었으면 경로로 찾음)
-    pub gen: u32,
-    pub path: String,
-}
-
-/// 2단계 (후보 고르기) 상태
-pub enum Rerank {
-    /// 아직 (2단계가 꺼졌거나 찾기가 끝나길 기다림)
+/// 2단계 (AI가 관련도 매기기) 상태
+pub enum Judge {
+    /// 아직 (2단계가 꺼졌거나 관련도 계산을 기다림)
     Idle,
-    /// 찾은 파일이 없어 건너뜀
+    /// 매길 후보가 없어 건너뜀
     Skipped,
     /// ChatGPT가 후보를 읽는 중 (후보 수)
     Reading(usize),
-    /// 고름 — (열쇠, 고른 까닭) 맞는 차례대로, 한 줄 요약
-    Done(Vec<(PickKey, String)>, String),
+    /// 매김 — 한 줄 요약
+    Done(String),
     Failed(AiError),
 }
 
-type RerankRx = crossbeam_channel::Receiver<Result<rerank::Picks, AiError>>;
+type JudgeRx = crossbeam_channel::Receiver<Result<rerank::Scores, AiError>>;
+type ScoreRx = crossbeam_channel::Receiver<Vec<(String, f32)>>;
 
 pub struct AskRun {
     pub question: String,
@@ -59,10 +60,19 @@ pub struct AskRun {
     rx: Option<crossbeam_channel::Receiver<Result<Plan, AiError>>>,
     /// 이 묶음만 보기 (None 이면 모두)
     pub only: Option<usize>,
-    pub rerank: Rerank,
-    rr_rx: Option<RerankRx>,
-    /// 보낸 후보 (번호 = 차례)
-    cand_keys: Vec<PickKey>,
+    /// PC 안 관련도 — 경로 → %
+    rel_local: HashMap<String, f32>,
+    /// AI 관련도 — 경로 → (%, 까닭)
+    rel_ai: HashMap<String, (f32, String)>,
+    /// 후보 정보 (2단계에 보낼 것)
+    info: HashMap<String, rerank::Cand>,
+    sc_rx: Option<ScoreRx>,
+    /// 관련도 계산을 마친 결과 (주소) — 같은 결과로 다시 계산하지 않음
+    scored_ptr: usize,
+    pub judge: Judge,
+    jg_rx: Option<JudgeRx>,
+    /// 2단계에 보낸 후보 경로 (번호 = 차례)
+    judge_paths: Vec<String>,
 }
 
 impl AskRun {
@@ -102,11 +112,17 @@ impl App {
             status: AskStatus::Local,
             rx: None,
             only: None,
-            rerank: Rerank::Idle,
-            rr_rx: None,
-            cand_keys: Vec::new(),
+            rel_local: HashMap::new(),
+            rel_ai: HashMap::new(),
+            info: HashMap::new(),
+            sc_rx: None,
+            scored_ptr: 0,
+            judge: Judge::Idle,
+            jg_rx: None,
+            judge_paths: Vec::new(),
         });
-        self.picks_view = None;
+        self.rel_view = None;
+        self.glow_t0 = ctx.input(|i| i.time);
         if self.ai.signed_in() {
             self.spawn_ai(ctx);
         }
@@ -140,10 +156,15 @@ impl App {
                         run.only = None;
                         run.status = AskStatus::Done;
                         run.rx = None;
-                        // 새 계획으로 다시 찾은 뒤 2단계를 다시
-                        run.rerank = Rerank::Idle;
-                        run.rr_rx = None;
-                        self.picks_view = None;
+                        // 새 계획(개념)으로 관련도를 다시
+                        run.rel_local.clear();
+                        run.rel_ai.clear();
+                        run.info.clear();
+                        run.sc_rx = None;
+                        run.scored_ptr = 0;
+                        run.judge = Judge::Idle;
+                        run.jg_rx = None;
+                        self.rel_view = None;
                         self.sel = 0;
                         self.want_scroll = Some(0.0);
                     }
@@ -159,32 +180,56 @@ impl App {
                 }
             }
         }
-        // 2단계 답
+        // 관련도 (PC 안)
         if let Some(run) = self.ask.as_mut() {
-            if let Some(rx) = &run.rr_rx {
+            if let Some(rx) = &run.sc_rx {
                 match rx.try_recv() {
-                    Ok(Ok(p)) => {
-                        let picks: Vec<(PickKey, String)> =
-                            p.picks.into_iter().filter_map(|(k, why)| run.cand_keys.get(k).cloned().map(|key| (key, why))).collect();
-                        let got = !picks.is_empty();
-                        run.rerank = Rerank::Done(picks, p.note);
-                        run.rr_rx = None;
-                        self.picks_view = None;
-                        if got {
+                    Ok(v) => {
+                        let first = run.rel_local.is_empty();
+                        for (path, sc) in v {
+                            run.rel_local.insert(path, sc);
+                        }
+                        run.sc_rx = None;
+                        run.scored_ptr = 0;
+                        self.rel_view = None;
+                        if first && !self.list_focus {
                             self.sel = 0;
-                            self.list_focus = false;
+                            self.want_scroll = Some(0.0);
+                        }
+                        ctx.request_repaint();
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                    Err(_) => run.sc_rx = None,
+                }
+            }
+        }
+        // 2단계 답 (AI 관련도)
+        if let Some(run) = self.ask.as_mut() {
+            if let Some(rx) = &run.jg_rx {
+                match rx.try_recv() {
+                    Ok(Ok(sc)) => {
+                        for (k, v, why) in sc.scores {
+                            if let Some(path) = run.judge_paths.get(k) {
+                                run.rel_ai.insert(path.clone(), (v, why));
+                            }
+                        }
+                        run.judge = Judge::Done(sc.note);
+                        run.jg_rx = None;
+                        self.rel_view = None;
+                        if !self.list_focus {
+                            self.sel = 0;
                             self.want_scroll = Some(0.0);
                         }
                         ctx.request_repaint();
                     }
                     Ok(Err(e)) => {
-                        run.rerank = Rerank::Failed(e);
-                        run.rr_rx = None;
+                        run.judge = Judge::Failed(e);
+                        run.jg_rx = None;
                     }
                     Err(crossbeam_channel::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(250)),
                     Err(_) => {
-                        run.rerank = Rerank::Failed(AiError::Unavailable);
-                        run.rr_rx = None;
+                        run.judge = Judge::Failed(AiError::Unavailable);
+                        run.jg_rx = None;
                     }
                 }
             }
@@ -208,138 +253,245 @@ impl App {
         }
     }
 
-    /// 2단계 — 지금 질문으로 다 찾았으면 위쪽 후보를 ChatGPT에 보내 고르게 함 (설정에서 켰을 때만)
-    pub(super) fn maybe_rerank(&mut self, ctx: &egui::Context) {
-        if !self.ask_mode || !self.eng.settings.read().ai_rerank || !self.ai.signed_in() {
+    /// 자연어 검색 — 지금 질문으로 다 찾았으면 위쪽 결과마다 관련도를 매기고, 2단계를 켰으면 AI에게도 매기게 함
+    pub(super) fn maybe_score(&mut self, ctx: &egui::Context) {
+        if !self.ask_mode {
             return;
         }
-        let (question, want, terms) = match self.ask.as_ref() {
-            Some(run) if matches!(run.status, AskStatus::Done) && matches!(run.rerank, Rerank::Idle) && run.only.is_none() => {
-                let mut terms: Vec<String> = Vec::new();
-                for q in &run.plan().queries {
-                    for w in q.split_whitespace() {
-                        if !terms.iter().any(|t| t == w) {
-                            terms.push(w.to_string());
-                        }
-                    }
-                }
-                (run.question.clone(), run.variants(), terms)
-            }
+        let Some(res) = self.res.clone() else { return };
+        let ptr = Arc::as_ptr(&res) as usize;
+        let (concepts, want) = match self.ask.as_ref() {
+            Some(run) if !matches!(run.status, AskStatus::Thinking) && run.sc_rx.is_none() && run.scored_ptr != ptr => (run.plan().concepts.clone(), run.variants()),
             _ => return,
         };
-        let Some(res) = self.res.clone() else { return };
         // 지금 계획으로 찾은 결과가 (문서 내용까지) 다 모였을 때
         let current = res.seq == self.seq && self.sent.as_ref().is_some_and(|(k, _)| k.variants == want);
         if !current || res.recent || !res.content_done {
             return;
         }
-        let mut cands: Vec<rerank::Cand> = Vec::new();
-        let mut keys: Vec<PickKey> = Vec::new();
-        for h in res.hits.iter().take(rerank::MAX_CANDS * 2) {
-            if cands.len() >= rerank::MAX_CANDS {
-                break;
+        // 1) 관련도 (PC 안) — 아직 안 매긴 것만
+        let mut rows: Vec<(String, rerank::Cand)> = Vec::new();
+        if !concepts.is_empty() {
+            for h in res.hits.iter().take(score::TOP_K) {
+                let Some(row) = self.row(h) else { continue };
+                let dir = row.flags & crate::index::fl::DIR != 0;
+                rows.push((
+                    row.path.clone(),
+                    rerank::Cand { name: row.name.clone(), folder: rerank::short_folder(&row.dir), mtime: row.mtime, size: row.size, dir, text: String::new() },
+                ));
             }
-            let Some(row) = self.row(h) else { continue };
-            let dir = row.flags & crate::index::fl::DIR != 0;
-            cands.push(rerank::Cand {
-                name: row.name.clone(),
-                folder: rerank::short_folder(&row.dir),
-                mtime: row.mtime,
-                size: row.size,
-                dir,
-                text: String::new(),
-            });
-            keys.push(PickKey { slot: h.slot, idx: h.idx, gen: res.gens.get(h.slot as usize).copied().unwrap_or(0), path: row.path.clone() });
         }
+        let judge_on = self.eng.settings.read().ai_rerank && self.ai.signed_in();
+        let db = self.eng.dir.join("content.db");
         let Some(run) = self.ask.as_mut() else { return };
-        if cands.is_empty() {
-            run.rerank = Rerank::Skipped;
+        let items: Vec<score::Item> = rows
+            .iter()
+            .filter(|(path, _)| !run.rel_local.contains_key(path))
+            .map(|(path, c)| score::Item { path: path.clone(), name: c.name.clone(), dir: c.dir })
+            .collect();
+        for (path, c) in rows.iter() {
+            run.info.entry(path.clone()).or_insert_with(|| c.clone());
+        }
+        if !items.is_empty() {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let c = ctx.clone();
+            std::thread::spawn(move || {
+                let v = score::score_all(&db, &concepts, &items);
+                let _ = tx.send(v);
+                c.request_repaint();
+            });
+            run.sc_rx = Some(rx);
             return;
         }
+        run.scored_ptr = ptr;
+        // 2) AI 관련도 (2단계) — ChatGPT 계획으로 찾았을 때, 한 질문에 한 번
+        if !judge_on || !matches!(run.status, AskStatus::Done) || !matches!(run.judge, Judge::Idle) || run.only.is_some() {
+            return;
+        }
+        let mut top: Vec<(usize, &String, f32)> = rows.iter().enumerate().map(|(i, (p, _))| (i, p, run.rel_local.get(p).copied().unwrap_or(0.0))).collect();
+        top.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        let paths: Vec<String> = top.iter().take(rerank::MAX_CANDS).map(|(_, p, _)| (*p).clone()).collect();
+        if paths.is_empty() {
+            run.judge = Judge::Skipped;
+            return;
+        }
+        let mut cands: Vec<rerank::Cand> = paths.iter().filter_map(|p| run.info.get(p).cloned()).collect();
+        if cands.len() != paths.len() {
+            run.judge = Judge::Skipped;
+            return;
+        }
+        let terms: Vec<String> = run.plan().concepts.iter().flat_map(|c| c.words.clone()).collect();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let g = self.ai.clone();
-        let db = self.eng.dir.join("content.db");
-        let paths: Vec<String> = keys.iter().map(|k| k.path.clone()).collect();
+        let question = run.question.clone();
         let c = ctx.clone();
         let n = cands.len();
+        let send_paths = paths.clone();
         std::thread::spawn(move || {
-            let mut cands = cands;
             // 본문 일부는 색인해 둔 글에서만 (파일을 새로 열거나 내려받지 않음)
-            rerank::fill_text(&db, &mut cands, &paths, &terms);
-            let r = ai::ask_rerank(&g, &question, &cands, now_secs());
+            rerank::fill_text(&db, &mut cands, &send_paths, &terms);
+            let r = ai::ask_judge(&g, &question, &cands, now_secs());
             let _ = tx.send(r);
             c.request_repaint();
         });
-        run.rerank = Rerank::Reading(n);
-        run.rr_rx = Some(rx);
-        run.cand_keys = keys;
+        run.judge = Judge::Reading(n);
+        run.jg_rx = Some(rx);
+        run.judge_paths = paths;
     }
 
-    /// AI가 고른 파일을 결과 맨 위로 (관련도 순일 때만 — 다른 정렬은 표시만)
-    pub(super) fn apply_picks(&mut self) {
+    /// 관련도 순으로 다시 줄 세움 (관련도 순 정렬일 때만 — 다른 정렬은 % 표시만)
+    pub(super) fn apply_relevance(&mut self) {
         let Some(src) = self.res.clone() else { return };
-        let picks: Vec<PickKey> = match self.ask.as_ref().map(|r| &r.rerank) {
-            Some(Rerank::Done(p, _)) if self.ask_mode && !p.is_empty() => p.iter().map(|(k, _)| k.clone()).collect(),
-            _ => {
-                self.picks_view = None;
-                return;
-            }
-        };
+        let active = self.ask_mode && self.ask.as_ref().is_some_and(|r| !r.rel_local.is_empty());
+        if !active {
+            self.rel_view = None;
+            return;
+        }
         if src.recent || src.sort != SortBy::Relevance {
             return;
         }
         let ptr = Arc::as_ptr(&src) as usize;
-        if let Some((p, v)) = &self.picks_view {
-            if *p == ptr {
+        if let Some((p, v)) = &self.rel_view {
+            if *p == ptr || Arc::ptr_eq(v, &src) {
                 self.res = Some(v.clone());
                 return;
             }
         }
-        let mut pos: Vec<usize> = Vec::new();
-        for k in &picks {
-            let same_gen = src.gens.get(k.slot as usize) == Some(&k.gen);
-            let mut found = if same_gen { src.hits.iter().position(|h| h.slot == k.slot && h.idx == k.idx) } else { None };
-            if found.is_none() && !same_gen {
-                // 색인이 다시 만들어졌으면 경로로 (위쪽만)
-                found = (0..src.hits.len().min(500)).find(|&i| self.row(&src.hits[i]).map(|r| r.path == k.path).unwrap_or(false));
-            }
-            if let Some(i) = found {
-                if !pos.contains(&i) {
-                    pos.push(i);
-                }
+        let n = src.hits.len().min(score::TOP_K);
+        let mut scored: Vec<(usize, f32)> = Vec::new();
+        let mut rest: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let s = self.row(&src.hits[i]).and_then(|r| self.rel_of(&r.path)).map(|(v, _, _)| v);
+            match s {
+                Some(v) => scored.push((i, v)),
+                None => rest.push(i),
             }
         }
-        let view = if pos.iter().enumerate().all(|(n, &i)| n == i) {
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let view = if scored.iter().enumerate().all(|(k, (i, _))| k == *i) {
             src.clone()
         } else {
             let mut hits: Vec<Hit> = Vec::with_capacity(src.hits.len());
-            hits.extend(pos.iter().map(|&i| src.hits[i]));
-            hits.extend(src.hits.iter().enumerate().filter(|(i, _)| !pos.contains(i)).map(|(_, h)| *h));
+            hits.extend(scored.iter().map(|(i, _)| src.hits[*i]));
+            hits.extend(rest.iter().map(|i| src.hits[*i]));
+            hits.extend(src.hits[n..].iter().copied());
             Arc::new(SearchRes { hits, ..(*src).clone() })
         };
         self.view_idx = None;
-        self.picks_view = Some((ptr, view.clone()));
+        self.rel_view = Some((ptr, view.clone()));
         self.res = Some(view);
     }
 
-    /// 이 결과가 AI가 고른 것이면 (차례 1부터, 고른 까닭)
-    pub(super) fn pick_of(&self, h: &Hit) -> Option<(usize, String)> {
+    /// 이 파일의 관련도 — (%, AI가 매겼는지, AI가 말한 까닭)
+    pub(super) fn rel_of(&self, path: &str) -> Option<(f32, bool, String)> {
         if !self.ask_mode {
             return None;
         }
-        let Some(Rerank::Done(picks, _)) = self.ask.as_ref().map(|r| &r.rerank) else { return None };
-        let gens = self.res.as_ref().map(|r| r.gens.as_slice()).unwrap_or(&[]);
-        picks
-            .iter()
-            .position(|(k, _)| k.slot == h.slot && k.idx == h.idx && gens.get(k.slot as usize) == Some(&k.gen))
-            .map(|i| (i + 1, picks[i].1.clone()))
+        let run = self.ask.as_ref()?;
+        let local = *run.rel_local.get(path)?;
+        let ai = run.rel_ai.get(path);
+        Some((score::blend(local, ai.map(|a| a.0)), ai.is_some(), ai.map(|a| a.1.clone()).unwrap_or_default()))
     }
 
-    pub(super) fn toggle_ask(&mut self) {
+    /// 관련도 표시 색 (바탕, 글자) — 높을수록 영남대 색이 짙게
+    pub(super) fn rel_colors(&self, v: f32) -> (Color32, Color32) {
+        let p = self.pal;
+        if v >= 70.0 {
+            let fg = if p.dark { Color32::from_rgb(110, 205, 230) } else { YU_BLUE };
+            (Color32::from_rgba_unmultiplied(YU_SKY.r(), YU_SKY.g(), YU_SKY.b(), if p.dark { 50 } else { 34 }), fg)
+        } else if v >= 40.0 {
+            (p.bg_bar, p.text2)
+        } else {
+            (p.bg_bar, p.text3)
+        }
+    }
+
+    /// AI·관련도 계산이 돌고 있는지 (검색창 빛이 숨 쉬듯)
+    fn nl_busy(&self) -> bool {
+        self.ask.as_ref().is_some_and(|r| matches!(r.status, AskStatus::Thinking) || r.sc_rx.is_some() || matches!(r.judge, Judge::Reading(_)))
+    }
+
+    /// 자연어 검색 중 검색창 바깥 빛 (상자를 칠하기 전에)
+    pub(super) fn paint_glow_under(&self, ui: &Ui, r: Rect, radius: f32) {
+        let p = self.pal;
+        let k = self.glow_level(ui);
+        let sky = YU_SKY;
+        let blue = if p.dark { Color32::from_rgb(70, 120, 210) } else { YU_BLUE };
+        let a = |c: Color32, v: f32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (v * k).round().clamp(0.0, 255.0) as u8);
+        let outer = egui::epaint::Shadow { offset: [0, 0], blur: 26, spread: 2, color: a(sky, if p.dark { 110.0 } else { 115.0 }) };
+        ui.painter().add(outer.as_shape(r, radius));
+        let inner = egui::epaint::Shadow { offset: [0, 0], blur: 10, spread: 0, color: a(blue, if p.dark { 90.0 } else { 70.0 }) };
+        ui.painter().add(inner.as_shape(r, radius));
+    }
+
+    /// 자연어 검색 중 검색창 테두리 — 왼쪽 YU Blue → 오른쪽 YU Sky Blue, 켤 때·물을 때 빛이 한 바퀴
+    pub(super) fn paint_glow_border(&self, ui: &Ui, r: Rect, radius: f32) {
+        let p = self.pal;
+        let now = ui.input(|i| i.time);
+        let k = self.glow_level(ui);
+        let blue = if p.dark { Color32::from_rgb(70, 120, 210) } else { YU_BLUE };
+        let bg = p.bg;
+        // 바탕과 섞어 세기를 조절 (반투명 선을 겹쳐 그리면 이음매가 점처럼 보임)
+        let strength = 0.55 + 0.45 * k;
+        let (l, w) = (r.left(), r.width().max(1.0));
+        let edge = move |x: f32| mix(bg, mix(blue, YU_SKY, ((x - l) / w).clamp(0.0, 1.0)), strength);
+        let pts = pill_points(r, radius);
+        ui.painter().add(egui::Shape::closed_line(pts.clone(), egui::epaint::PathStroke::new_uv(1.8, move |_, pos| edge(pos.x))));
+        // 빛이 한 바퀴 (켤 때·물을 때)
+        let since = now - self.glow_t0;
+        if (0.0..GLOW_INTRO).contains(&since) {
+            let n = pts.len();
+            let lens: Vec<f32> = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).collect();
+            let total: f32 = lens.iter().sum();
+            let e = ease((since / GLOW_INTRO) as f32);
+            let head = e * total;
+            let tail = total * 0.22;
+            let light = if p.dark { Color32::WHITE } else { Color32::from_rgb(150, 232, 246) };
+            let fade = 1.0 - e * 0.5;
+            let mut acc = 0.0f32;
+            for i in 0..n {
+                let mid = acc + lens[i] / 2.0;
+                acc += lens[i];
+                let d = head - mid;
+                if d < 0.0 || d > tail {
+                    continue;
+                }
+                let f = (1.0 - d / tail) * fade;
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                let c = mix(edge((a.x + b.x) / 2.0), light, f);
+                ui.painter().line_segment([a, b], Stroke::new(1.8 + 1.8 * f, c));
+            }
+            if let Some(hp) = point_at(&pts, &lens, head) {
+                ui.painter().circle_filled(hp, 6.5, Color32::from_rgba_unmultiplied(light.r(), light.g(), light.b(), (80.0 * fade) as u8));
+                ui.painter().circle_filled(hp, 2.8, mix(light, Color32::WHITE, 0.6));
+            }
+            ui.ctx().request_repaint();
+        } else if self.nl_busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    /// 빛 세기 0~1 — 켤 때 차오르고, AI가 일하는 동안 숨 쉬듯
+    fn glow_level(&self, ui: &Ui) -> f32 {
+        let now = ui.input(|i| i.time);
+        let intro = (((now - self.glow_t0) / GLOW_INTRO).clamp(0.0, 1.0)) as f32;
+        let mut k = 0.3 + 0.7 * ease(intro);
+        if self.nl_busy() {
+            k *= 0.7 + 0.3 * (0.5 + 0.5 * (now * std::f64::consts::TAU / 1.6).sin() as f32);
+        }
+        k
+    }
+
+    pub(super) fn toggle_ask(&mut self, now: f64) {
         self.ask_mode = !self.ask_mode;
         if !self.ask_mode && self.ask.take().is_some() {
             // 질문 글을 파일 이름으로 찾지 않게
             self.query.clear();
+        }
+        self.rel_view = None;
+        if self.ask_mode {
+            self.glow_t0 = now;
         }
         let on = self.ask_mode;
         self.eng.update_settings(|s| s.ai_mode = on);
@@ -352,19 +504,39 @@ impl App {
         self.ai.start_sign_in(move || c.request_repaint());
     }
 
-    /// 제목 줄의 'AI 질문' 단추
+    /// 제목 줄의 '자연어 검색' 스위치
     pub(super) fn ask_chip(&mut self, ui: &mut Ui, chip: Rect) {
         let p = self.pal;
         let cy = chip.center().y;
         let resp = ui.interact(chip, ui.scope_id().with("ask-chip"), Sense::click());
         let on = self.ask_mode;
-        ui.painter().rect_filled(chip, 17, if on { p.accent_soft } else if resp.hovered() { p.hover_strong } else { p.bg_bar });
-        self.icons.paint(ui, "2728", Rect::from_center_size(egui::pos2(chip.left() + 20.0, cy), Vec2::splat(17.0)));
-        ui.painter().text(egui::pos2(chip.left() + 33.0, cy), Align2::LEFT_CENTER, "AI 질문", theme::bold(13.0), if on { p.accent } else { p.text2 });
+        let tint = if p.dark { YU_SKY } else { YU_BLUE };
+        let fill = if on {
+            Color32::from_rgba_unmultiplied(YU_SKY.r(), YU_SKY.g(), YU_SKY.b(), if p.dark { 48 } else { 30 })
+        } else if resp.hovered() {
+            p.hover_strong
+        } else {
+            p.bg_bar
+        };
+        ui.painter().rect_filled(chip, 17, fill);
+        self.icons.paint(ui, "2728", Rect::from_center_size(egui::pos2(chip.left() + 19.0, cy), Vec2::splat(17.0)));
+        ui.painter().text(egui::pos2(chip.left() + 32.0, cy), Align2::LEFT_CENTER, "자연어 검색", theme::bold(13.0), if on { tint } else { p.text2 });
+        // 영남대 색 스위치
+        let sw = Rect::from_center_size(egui::pos2(chip.right() - 22.0, cy), Vec2::new(26.0, 16.0));
+        let t = ui.ctx().animate_bool(ui.scope_id().with("ask-sw"), on);
+        ui.painter().rect_filled(sw, 8, mix(p.disabled, tint, t));
+        let rad = sw.height() / 2.0 - 2.5;
+        let kx = egui::lerp(sw.left() + rad + 2.5..=sw.right() - rad - 2.5, t);
+        ui.painter().circle_filled(egui::pos2(kx, cy), rad, Color32::WHITE);
         if resp.clicked() {
-            self.toggle_ask();
+            let now = ui.input(|i| i.time);
+            self.toggle_ask(now);
         }
-        resp.on_hover_text(if on { "AI 질문 끄기 (Alt+A) — 보통 검색으로" } else { "질문으로 찾기 (Alt+A) — 예: 지난달에 만든 투자심의 발표자료" });
+        resp.on_hover_text(if on {
+            "자연어 검색 끄기 (Alt+A) — 보통 검색으로"
+        } else {
+            "자연어 검색 (Alt+A) — 말로 쓰면 관련된 문서를 관련도 순으로 찾음"
+        });
     }
 
     /// 검색창 아래 AI 줄 — 무엇으로 찾는지, 로그인·사용량
@@ -400,7 +572,7 @@ impl App {
                     ui.painter().rect_filled(br, 10, p.accent_soft);
                     ui.painter().galley(egui::pos2(br.left() + 7.0, cy - g.size().y / 2.0), g, p.accent);
                     ui.interact(br, ui.scope_id().with("ask-rr-on"), Sense::hover())
-                        .on_hover_text("2단계 켬 — 다 찾은 뒤 위쪽 후보의 이름·폴더·본문 일부도 ChatGPT에 보내 가장 맞는 파일을 골라요 (설정 › AI로 찾기에서 끔)");
+                        .on_hover_text("2단계 켬 — 다 찾은 뒤 위쪽 후보 20개의 이름·폴더·본문 일부도 ChatGPT에 보내 관련도를 매겨요 (설정 › 자연어 검색에서 끔)");
                     rx = br.left() - 8.0;
                 }
                 rx -= 4.0;
@@ -435,30 +607,32 @@ impl App {
             None => {
                 let hint = match (&view, &self.ai_note) {
                     (_, Some(e)) => (e.message(), p.danger),
-                    (View::SignedOut, _) => ("질문을 쓰고 Enter — 날짜·종류는 바로 알아듣고, ChatGPT로 로그인하면 비슷한 말까지 찾아요".to_string(), p.text2),
+                    (View::SignedOut, _) => ("말로 쓰고 Enter — 날짜·종류는 바로 알아듣고, ChatGPT로 로그인하면 비슷한 말까지 찾아요".to_string(), p.text2),
                     (View::NeedsReauth { .. }, _) => (AiError::NeedsReauth.message(), p.danger),
-                    _ => ("질문을 쓰고 Enter — 예: 작년 가을에 만든 투자심의 발표자료".to_string(), p.text2),
+                    _ => ("말로 쓰고 Enter — 관련된 문서를 관련도 순으로 찾아요".to_string(), p.text2),
                 };
                 (hint.0, hint.1, None)
             }
             Some(run) => {
                 let plan = run.plan().clone();
                 let dots = ".".repeat(1 + (ctx.input(|i| i.time) * 3.0) as usize % 3);
+                let scoring = run.sc_rx.is_some();
+                let rated = !run.rel_local.is_empty();
                 match &run.status {
                     AskStatus::Thinking => (format!("ChatGPT가 질문을 읽는 중{dots}"), p.text2, Some(plan)),
+                    _ if scoring => (format!("관련도 매기는 중{dots}"), p.text2, Some(plan)),
                     AskStatus::Failed(e) => (e.message(), p.danger, Some(plan)),
-                    AskStatus::Local => ("바로 해석해 찾음".to_string(), p.text2, Some(plan)),
+                    AskStatus::Local => (if rated { "바로 해석해 관련도 순으로" } else { "바로 해석해 찾음" }.to_string(), p.text2, Some(plan)),
                     AskStatus::Done => {
                         let note = if plan.note.is_empty() { "AI가 바꾼 조건으로 찾음".to_string() } else { plan.note.clone() };
-                        match &run.rerank {
-                            Rerank::Reading(n) => (format!("ChatGPT가 후보 {n}개를 읽고 고르는 중{dots}"), p.text2, Some(plan)),
-                            Rerank::Done(picks, rn) if !picks.is_empty() => {
-                                let rn = if rn.is_empty() { &note } else { rn };
-                                (format!("AI가 {}개를 골랐어요 · {rn}", picks.len()), p.text, Some(plan))
+                        match &run.judge {
+                            Judge::Reading(n) => (format!("ChatGPT가 위쪽 {n}개를 읽고 관련도를 매기는 중{dots}"), p.text2, Some(plan)),
+                            Judge::Done(jn) => {
+                                let jn = if jn.is_empty() { &note } else { jn };
+                                (format!("AI가 관련도를 매겼어요 · {jn}"), p.text, Some(plan))
                             }
-                            Rerank::Done(..) => ("후보 가운데 딱 맞는 파일을 고르지 못했어요 — 찾은 차례대로 보여요".to_string(), p.text2, Some(plan)),
-                            Rerank::Failed(e) => (format!("2단계 고르기 못 함 — {}", e.message()), p.danger, Some(plan)),
-                            Rerank::Idle | Rerank::Skipped => (note, p.text, Some(plan)),
+                            Judge::Failed(e) => (format!("2단계 못 함 — {}", e.message()), p.danger, Some(plan)),
+                            Judge::Idle | Judge::Skipped => (note, p.text, Some(plan)),
                         }
                     }
                 }
@@ -476,9 +650,9 @@ impl App {
         // 실패했을 때 할 일
         let mut retry_rr = false;
         if let Some(run) = self.ask.as_ref() {
-            if let (AskStatus::Done, Rerank::Failed(e)) = (&run.status, &run.rerank) {
+            if let (AskStatus::Done, Judge::Failed(e)) = (&run.status, &run.judge) {
                 let usage = *e == AiError::UsageLimit;
-                let label = if usage { "사용량 관리" } else { "다시 고르기" };
+                let label = if usage { "사용량 관리" } else { "다시 매기기" };
                 let (r, resp) = text_button_at(ui, x, cy, label, p.accent, None, "ask-rr-retry");
                 if resp.clicked() {
                     if usage {
@@ -558,7 +732,8 @@ impl App {
         }
         if retry_rr {
             if let Some(run) = self.ask.as_mut() {
-                run.rerank = Rerank::Idle;
+                run.judge = Judge::Idle;
+                run.scored_ptr = 0;
             }
         }
         if want_sign_in {
@@ -586,7 +761,7 @@ impl App {
             ui.label(egui::RichText::new("ChatGPT 플랜을 쓰고 있어요").font(theme::title(18.0)).color(p.text));
             ui.add_space(8.0);
             for line in [
-                "깃털파인더의 AI 질문은 ChatGPT 플랜 사용량에서 빠져요 (API 키·추가 요금 없음).",
+                "깃털파인더의 자연어 검색은 ChatGPT 플랜 사용량에서 빠져요 (API 키·추가 요금 없음).",
                 "ChatGPT 설정 › 사용량에서 이 앱이 쓴 양을 보고 주간 한도를 정할 수 있어요.",
                 "기본으로 보내는 것은 질문 글뿐이에요 — 설정의 2단계를 켜면 위쪽 후보 문서의 이름·본문 일부도 보내요.",
             ] {
@@ -626,7 +801,7 @@ impl App {
             ui.label(egui::RichText::new("2단계를 켤까요?").font(theme::title(18.0)).color(p.text));
             ui.add_space(8.0);
             for line in [
-                "다 찾은 뒤 위쪽 후보 최대 15개의 파일 이름·폴더 끝 두 단계·고친 날·크기와 본문 일부(파일마다 400자 안팎)를 ChatGPT(OpenAI 서버)로 보내요.",
+                "다 찾은 뒤 관련도 위쪽 후보 최대 20개의 파일 이름·폴더 끝 두 단계·고친 날·크기와 본문 일부(파일마다 400자 안팎)를 ChatGPT(OpenAI 서버)로 보내요.",
                 "회사 기밀이나 개인정보가 든 문서가 후보에 들면 그 일부도 함께 나가요.",
                 "질문 하나에 ChatGPT를 두 번 불러 사용량이 더 빠져요.",
                 "본문은 이미 색인해 둔 글에서만 꺼내요 — 파일을 새로 열거나 클라우드에서 내려받지 않아요.",
@@ -655,7 +830,7 @@ impl App {
         }
     }
 
-    /// 설정 — AI로 찾기 (ChatGPT)
+    /// 설정 — 자연어 검색 (ChatGPT)
     pub(super) fn section_ai(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let ctx = ui.ctx().clone();
@@ -665,32 +840,34 @@ impl App {
             self.section_title(
                 ui,
                 "2728",
-                "AI로 찾기 (ChatGPT)",
-                "1단계는 질문 글만 ChatGPT에 보내 검색 조건으로 바꿈 · 찾기는 PC 안 색인으로 · API 키 없이 ChatGPT 플랜 사용량에서 빠짐",
+                "자연어 검색 (ChatGPT)",
+                "말로 쓰면 관련된 문서를 찾아 관련도(%) 순으로 보임 · 1단계는 질문 글만 ChatGPT에 보내 검색 조건으로 바꾸고, 찾기와 관련도 계산은 PC 안에서 · API 키 없이 ChatGPT 플랜 사용량에서 빠짐",
                 &mut icons,
             );
             let mut on = self.ask_mode;
-            if toggle_row(ui, &p, "AI 질문으로 찾기 (검색창 옆 'AI 질문' · Alt+A)", &mut on) {
-                self.toggle_ask();
+            if toggle_row(ui, &p, "자연어 검색 (검색창 옆 스위치 · Alt+A)", &mut on) {
+                self.toggle_ask(ctx.input(|i| i.time));
             }
             // 2단계 — 켤 때는 한 번 더 물음
             let mut rr = self.eng.settings.read().ai_rerank;
-            if toggle_row(ui, &p, "2단계: 후보 문서 내용까지 읽혀 가장 맞는 파일 고르기", &mut rr) {
+            if toggle_row(ui, &p, "2단계: 위쪽 후보를 ChatGPT가 직접 읽고 관련도 매기기", &mut rr) {
                 if rr {
                     self.rr_confirm = true;
                 } else {
                     self.eng.update_settings(|s| s.ai_rerank = false);
-                    // 고른 표시도 거둠 (다시 켜면 그때 다시 고름)
+                    // AI 관련도도 거둠 (다시 켜면 그때 다시 매김)
                     if let Some(run) = self.ask.as_mut() {
-                        run.rr_rx = None;
-                        run.rerank = Rerank::Idle;
+                        run.jg_rx = None;
+                        run.judge = Judge::Idle;
+                        run.rel_ai.clear();
+                        run.scored_ptr = 0;
                     }
-                    self.picks_view = None;
+                    self.rel_view = None;
                 }
             }
             ui.label(
                 egui::RichText::new(
-                    "켜면 다 찾은 뒤 위쪽 후보 최대 15개의 이름·폴더 끝 두 단계·고친 날·본문 일부를 ChatGPT에 보내, 질문에 가장 맞는 파일을 골라 맨 위에 'AI 추천'으로 보임 · 정확도는 오르지만 문서 일부가 OpenAI 서버로 나가고 질문마다 사용량이 한 번 더 빠짐",
+                    "켜면 다 찾은 뒤 관련도 위쪽 후보 최대 20개의 이름·폴더 끝 두 단계·고친 날·본문 일부를 ChatGPT에 보내, AI가 매긴 관련도(65%)와 PC 안 관련도(35%)를 섞어 줄 세움 · 정확도는 오르지만 문서 일부가 OpenAI 서버로 나가고 질문마다 사용량이 한 번 더 빠짐",
                 )
                 .font(theme::body(12.0))
                 .color(p.text3),
@@ -733,6 +910,8 @@ impl App {
                             if let Some(run) = self.ask.as_mut() {
                                 run.status = AskStatus::Local;
                                 run.ai = None;
+                                run.rel_ai.clear();
+                                run.judge = Judge::Idle;
                             }
                         }
                     });
@@ -761,7 +940,7 @@ impl App {
                         self.ai.start_sign_in(move || c.request_repaint());
                     }
                     ui.label(
-                        egui::RichText::new("브라우저에서 ChatGPT에 로그인하고 'ChatGPT 플랜 사용'을 허용하면 됨 · 팀원은 각자 자기 계정으로 로그인 · 로그인하지 않아도 날짜·종류는 바로 알아들음")
+                        egui::RichText::new("브라우저에서 ChatGPT에 로그인하고 'ChatGPT 플랜 사용'을 허용하면 됨 · 팀원은 각자 자기 계정으로 로그인 · 로그인하지 않아도 날짜·종류는 바로 알아듣고 관련도도 매김")
                             .font(theme::body(12.0))
                             .color(p.text3),
                     );
@@ -800,4 +979,60 @@ fn paint_text_button(ui: &mut Ui, r: Rect, g: std::sync::Arc<egui::Galley>, colo
     }
     ui.painter().galley(egui::pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, color);
     (r, resp)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// 둥근 상자 테두리를 따라 도는 점들 — 왼쪽 가운데에서 시작해 시계 방향
+fn pill_points(r: Rect, radius: f32) -> Vec<Pos2> {
+    let rad = radius.min(r.height() / 2.0).min(r.width() / 2.0).max(1.0);
+    let (l, t, rt, b) = (r.left() + rad, r.top() + rad, r.right() - rad, r.bottom() - rad);
+    let arc = |c: Pos2, a0: f32, a1: f32, out: &mut Vec<Pos2>| {
+        let steps = 14;
+        for k in 0..steps {
+            let a = a0 + (a1 - a0) * k as f32 / steps as f32;
+            out.push(egui::pos2(c.x + rad * a.cos(), c.y + rad * a.sin()));
+        }
+    };
+    use std::f32::consts::PI;
+    let mut v = Vec::with_capacity(96);
+    // 왼쪽 위 모서리 (왼쪽 가운데부터)
+    v.push(egui::pos2(r.left(), (t + b) / 2.0));
+    v.push(egui::pos2(r.left(), t));
+    arc(egui::pos2(l, t), PI, 1.5 * PI, &mut v);
+    // 윗변을 잘게 (빛이 고르게 지나가게)
+    let seg = 24;
+    for k in 0..seg {
+        v.push(egui::pos2(l + (rt - l) * k as f32 / seg as f32, r.top()));
+    }
+    arc(egui::pos2(rt, t), 1.5 * PI, 2.0 * PI, &mut v);
+    v.push(egui::pos2(r.right(), b));
+    arc(egui::pos2(rt, b), 0.0, 0.5 * PI, &mut v);
+    for k in 0..seg {
+        v.push(egui::pos2(rt - (rt - l) * k as f32 / seg as f32, r.bottom()));
+    }
+    arc(egui::pos2(l, b), 0.5 * PI, PI, &mut v);
+    v.dedup_by(|a, b| a.distance(*b) < 0.01);
+    v
+}
+
+/// 테두리 위 거리 d 의 자리
+fn point_at(pts: &[Pos2], lens: &[f32], d: f32) -> Option<Pos2> {
+    let mut acc = 0.0;
+    for i in 0..pts.len() {
+        if acc + lens[i] >= d {
+            let t = if lens[i] > 0.0 { (d - acc) / lens[i] } else { 0.0 };
+            return Some(pts[i] + (pts[(i + 1) % pts.len()] - pts[i]) * t);
+        }
+        acc += lens[i];
+    }
+    pts.first().copied()
 }

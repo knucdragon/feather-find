@@ -98,6 +98,8 @@ pub struct SearchReq {
     /// 폴더·파일 차례
     pub dirs: DirOrder,
     pub content: bool,
+    /// AI로 찾기 — 검색어 여러 개를 따로 찾아 합침 (비면 `text` 로 보통 검색)
+    pub variants: Vec<String>,
 }
 
 /// 내용 결과 상한·시간 (찾는 대로 흘려 보내므로 넉넉히 — 결과가 잘리지 않게)
@@ -1866,6 +1868,11 @@ impl Engine {
             }
             self.cancel_content.store(false, Ordering::SeqCst);
             let t0 = Instant::now();
+            if !req.variants.is_empty() {
+                self.run_variants(&req, &rx, t0);
+                prev = None;
+                continue;
+            }
             let q = Query::parse(&req.text, req.phrase);
             let now = now_secs() as u32;
             let changes = self.changes.load(Ordering::Relaxed);
@@ -1989,6 +1996,115 @@ impl Engine {
             res.ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.publish(res);
         }
+    }
+
+    /// AI로 찾기 — 낱말 묶음마다 따로 찾아 합침 (같은 파일은 한 줄로, 여러 묶음에 걸리면 위로)
+    fn run_variants(&self, req: &SearchReq, rx: &Receiver<SearchReq>, t0: Instant) {
+        let qs: Vec<Query> = req.variants.iter().map(|v| Query::parse(v, false)).collect();
+        let now = now_secs() as u32;
+        let changes = self.changes.load(Ordering::Relaxed);
+        let slots: Vec<Arc<Slot>> = self.slots.read().iter().filter(|s| s.searchable()).cloned().collect();
+        // 조건은 묶음마다 같음 — 첫 묶음 것으로 (내용 결과 거르기에도 씀)
+        let eff = req.filter.merged(&qs[0]);
+        // 형광펜: 묶음들의 낱말 모두
+        let mut words: Vec<&str> = Vec::new();
+        for v in &req.variants {
+            for w in v.split_whitespace().filter(|w| !w.contains(':')) {
+                if !words.contains(&w) {
+                    words.push(w);
+                }
+            }
+        }
+        let mut res = SearchRes {
+            seq: req.seq,
+            text: words.join(" "),
+            sort: req.sort,
+            dirs: req.dirs,
+            filter: eff.clone(),
+            changes,
+            phrase: false,
+            ..Default::default()
+        };
+        {
+            let guards: Vec<_> = slots.iter().map(|s| (s.id, s.seg.read())).collect();
+            let segs: Vec<(u16, &Segment)> = guards.iter().map(|(id, g)| (*id, &**g)).collect();
+            res.gens = vec![0; self.slots.read().len()];
+            for (id, g) in &guards {
+                if let Some(x) = res.gens.get_mut(*id as usize) {
+                    *x = g.gen;
+                }
+            }
+            let mut at: HashMap<(u16, u32), usize> = HashMap::new();
+            let mut hits: Vec<Hit> = Vec::new();
+            for q in &qs {
+                // 낱말도 조건도 없으면 모든 파일이 걸리므로 건너뜀
+                if q.terms.is_empty() && req.filter.merged(q).is_plain() {
+                    continue;
+                }
+                for h in search::search_names(&segs, q, &req.filter, now, None) {
+                    match at.get(&(h.slot, h.idx)) {
+                        Some(&k) => {
+                            let e = &mut hits[k];
+                            e.score = e.score.max(h.score) + 30;
+                            e.m |= h.m;
+                        }
+                        None => {
+                            at.insert((h.slot, h.idx), hits.len());
+                            hits.push(h);
+                        }
+                    }
+                }
+            }
+            res.hits = hits;
+            res.name_count = res.hits.len();
+            let lookup = |id: u16| segs.iter().find(|(i, _)| *i == id).map(|(_, s)| *s);
+            if req.sort == SortBy::Relevance {
+                self.usage.apply(&mut res.hits, &lookup, now);
+            }
+            search::sort_hits(&mut res.hits, req.sort, req.dirs, &lookup);
+        }
+        let want = req.content && qs.iter().any(|q| !q.content_terms.is_empty());
+        res.content_done = !want;
+        res.ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.publish(res.clone());
+        if !want {
+            return;
+        }
+        // 내용: 묶음마다 차례로 — 같은 파일은 나온 횟수를 더함
+        let n = qs.iter().filter(|q| !q.content_terms.is_empty()).count().max(1) as u32;
+        let budget = (CONTENT_BUDGET / n).max(Duration::from_millis(1500));
+        let mut all: Vec<ContentHit> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let mut where_cache = HashMap::new();
+        let mut truncated = false;
+        for q in qs.iter().filter(|q| !q.content_terms.is_empty()) {
+            let found = match self.store_r.lock().as_ref() {
+                Some(s) => s.search(&q.content_terms, CONTENT_LIMIT, budget, &self.cancel_content),
+                None => (Vec::new(), false),
+            };
+            truncated |= found.1;
+            for h in found.0 {
+                match at.get(&h.path) {
+                    Some(&k) => all[k].count += h.count,
+                    None => {
+                        at.insert(h.path.clone(), all.len());
+                        all.push(h);
+                    }
+                }
+            }
+            if !rx.is_empty() {
+                return;
+            }
+            let mut part = res.clone();
+            self.merge_content(&mut part, all.clone(), now, &mut where_cache);
+            part.ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.publish(part);
+        }
+        self.merge_content(&mut res, all, now, &mut where_cache);
+        res.content_truncated = truncated;
+        res.content_done = true;
+        res.ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.publish(res);
     }
 
     /// 바로 답하는 검색 (깃털 탐색기 통로용) — 관련도 순, 설정의 '시스템 파일 보이기'를 따름
@@ -2180,6 +2296,26 @@ mod tests {
         assert_eq!(eng.query_sync("file1 size:>1mb", true, false).hits.len(), 0);
         assert_eq!(eng.query_sync("seed lab date:작년", true, false).hits.len(), 0);
         assert!(eng.query_sync("size:", true, false).hits.is_empty());
+        // AI로 찾기: 낱말 묶음마다 찾아 합침 — 한 묶음만 맞아도 나오고, 같은 파일은 한 줄
+        let req = |seq: u64, v: &[&str]| SearchReq {
+            seq,
+            text: String::new(),
+            phrase: true,
+            filter: Filter::default(),
+            sort: SortBy::Relevance,
+            dirs: DirOrder::Mixed,
+            content: false,
+            variants: v.iter().map(|x| x.to_string()).collect(),
+        };
+        eng.submit(req(900, &["seed lab", "운영계획 ext:txt", "없는낱말"]));
+        assert!(wait(&|| eng.result().map(|r| r.seq == 900 && r.content_done).unwrap_or(false)), "묶음 검색");
+        let r = eng.result().unwrap();
+        assert_eq!(r.hits.len(), 1);
+        assert!(!r.phrase && r.text.contains("운영계획") && !r.text.contains("ext:"));
+        eng.submit(req(901, &["file1", "file2 date:작년"]));
+        assert!(wait(&|| eng.result().map(|r| r.seq == 901).unwrap_or(false)));
+        // 조건은 첫 묶음 것이 함께 걸리지 않음 — 묶음마다 자기 조건 (file1·file1x 11개, file2 는 작년 것 없음)
+        assert_eq!(eng.result().unwrap().hits.len(), 11);
         // 숨겨 두면 반납, 그동안도 검색은 됨 (띠 없이)
         eng.set_visible(false);
         eng.maybe_trim(0);

@@ -1,5 +1,6 @@
 //! 화면 — 제목 줄 가운데 검색창, 웹 검색처럼 보이는 결과(또는 촘촘한 목록), 설정, 처음 화면
 
+pub mod ask;
 pub mod conds;
 pub mod fmt;
 pub mod icons;
@@ -67,10 +68,32 @@ struct Row {
     offline: bool,
 }
 
+/// 엔진에 보낸 검색 (같으면 다시 보내지 않음)
+#[derive(Clone, PartialEq)]
+struct SentKey {
+    text: String,
+    filter: Filter,
+    sort: SortBy,
+    dirs: DirOrder,
+    content: bool,
+    phrase: bool,
+    variants: Vec<String>,
+}
+
 pub struct App {
     eng: Arc<Engine>,
+    /// ChatGPT 연결 (AI로 찾기)
+    ai: Arc<crate::ai::ChatGpt>,
+    /// AI 질문으로 찾는 중 (검색창이 질문 칸)
+    ask_mode: bool,
+    /// 마지막 질문과 그 계획
+    ask: Option<ask::AskRun>,
+    /// 로그인 실패 등 한 번 보일 말
+    ai_note: Option<crate::ai::AiError>,
+    /// 첫 로그인 안내 창
+    ai_welcome: bool,
     query: String,
-    sent: Option<(String, Filter, SortBy, DirOrder, bool, bool, u64)>,
+    sent: Option<(SentKey, u64)>,
     seq: u64,
     tab: Tab,
     /// 종류·확장자·크기·수정한 날짜 조건
@@ -155,6 +178,11 @@ impl App {
         #[cfg(windows)]
         crate::win::attach(cc, &st);
         App {
+            ai: crate::ai::ChatGpt::load(&crate::platform::data_dir()),
+            ask_mode: st.ai_mode,
+            ask: None,
+            ai_note: None,
+            ai_welcome: false,
             eng,
             // 개발·시험용: 시작할 때 검색어 채우기
             query: std::env::var("FF_QUERY").unwrap_or_default(),
@@ -212,7 +240,8 @@ impl App {
 
     /// 검색 결과를 보이는 중 (검색어나 조건이 있음) — 아니면 '최근에 고친 문서'
     fn is_search(&self) -> bool {
-        !self.query.trim().is_empty() || self.conds.active(now_secs())
+        let typed = if self.ask_mode { !self.ask_variants().is_empty() } else { !self.query.trim().is_empty() };
+        typed || self.conds.active(now_secs())
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, t: Theme) {
@@ -231,8 +260,18 @@ impl App {
     fn maybe_search(&mut self, now_t: f64) {
         let f = self.filter();
         let changes = self.eng.changes.load(Ordering::Relaxed);
-        let key = (self.query.clone(), f.clone(), self.sort, self.dirs, self.content_on, self.phrase);
-        let same = |s: &(String, Filter, SortBy, DirOrder, bool, bool, u64)| s.0 == key.0 && s.1 == key.1 && s.2 == key.2 && s.3 == key.3 && s.4 == key.4 && s.5 == key.5;
+        // AI 질문 중이면 질문 글이 아니라 계획(낱말 묶음)으로 찾음
+        let variants = self.ask_variants();
+        let key = SentKey {
+            text: if self.ask_mode { String::new() } else { self.query.clone() },
+            filter: f,
+            sort: self.sort,
+            dirs: self.dirs,
+            content: self.content_on,
+            phrase: self.phrase,
+            variants,
+        };
+        let same = |s: &(SentKey, u64)| s.0 == key;
         let mut need = match &self.sent {
             Some(s) => !same(s),
             None => true,
@@ -240,7 +279,7 @@ impl App {
         // 색인이 바뀌면 2.5초에 한 번까지 결과를 새로 (새로 생긴 파일이 곧 보임)
         if !need && self.is_search() {
             if let Some(s) = &self.sent {
-                if s.6 != changes && now_t - self.last_live > 2.5 {
+                if s.1 != changes && now_t - self.last_live > 2.5 {
                     need = true;
                 }
             }
@@ -257,8 +296,17 @@ impl App {
             let text_changed = self.sent.as_ref().map(|s| !same(s)).unwrap_or(true);
             self.seq += 1;
             self.last_live = now_t;
-            self.eng.submit(SearchReq { seq: self.seq, text: key.0.clone(), phrase: key.5, filter: key.1.clone(), sort: key.2, dirs: key.3, content: key.4 });
-            self.sent = Some((key.0, key.1, key.2, key.3, key.4, key.5, changes));
+            self.eng.submit(SearchReq {
+                seq: self.seq,
+                text: key.text.clone(),
+                phrase: key.phrase,
+                filter: key.filter.clone(),
+                sort: key.sort,
+                dirs: key.dirs,
+                content: key.content,
+                variants: key.variants.clone(),
+            });
+            self.sent = Some((key, changes));
             // 색인이 바뀌었을 수 있음 — 미리 보기 글은 다시 읽음
             self.peek.forget();
             if text_changed {
@@ -501,9 +549,13 @@ impl App {
             self.focus_search = true;
         }
         cresp.on_hover_text(if on { "문서 안 글자까지 찾는 중 — 누르면 파일 이름만" } else { "누르면 문서 안 글자까지 찾음" });
+        // AI 질문 켜고 끄기
+        let ask_w = 98.0;
+        let ask_chip = Rect::from_center_size(egui::pos2(chip.left() - 8.0 - ask_w / 2.0, cy), Vec2::new(ask_w, 34.0));
+        self.ask_chip(ui, ask_chip);
         // 가운데 검색창
         let left = x.max(full.left() + 60.0);
-        let right_edge = chip.left() - 14.0;
+        let right_edge = ask_chip.left() - 14.0;
         let w = (right_edge - left).clamp(200.0, 760.0);
         let sx = if right_edge - left > 760.0 { left + ((right_edge - left) - 760.0) * 0.35 } else { left };
         let sbox = Rect::from_min_size(egui::pos2(sx, cy - 21.0), Vec2::new(w, 42.0));
@@ -518,11 +570,12 @@ impl App {
         if focused {
             ui.painter().rect_stroke(r, 21, Stroke::new(1.5, p.accent), StrokeKind::Inside);
         }
-        self.icons.paint(ui, "1F50D", Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), Vec2::splat(19.0)));
+        self.icons.paint(ui, if self.ask_mode { "2728" } else { "1F50D" }, Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), Vec2::splat(19.0)));
         let has = !self.query.is_empty();
         let text_rect = Rect::from_min_max(egui::pos2(r.left() + 44.0, r.top() + 4.0), egui::pos2(r.right() - if has { 40.0 } else { 16.0 }, r.bottom() - 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let hint = egui::RichText::new("파일 이름이나 문서 속 글자를 찾아보세요").color(p.text3).font(theme::body(15.5));
+        let hint_text = if self.ask_mode { "무엇을 찾을지 물어보세요 — 예: 작년 가을에 만든 투자심의 발표자료 (Enter)" } else { "파일 이름이나 문서 속 글자를 찾아보세요" };
+        let hint = egui::RichText::new(hint_text).color(p.text3).font(theme::body(15.5));
         let te = egui::TextEdit::singleline(&mut self.query)
             .id(id)
             .frame(Frame::NONE)
@@ -543,7 +596,13 @@ impl App {
         }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             let m = ui.input(|i| i.modifiers);
-            self.open_sel(if m.ctrl { 1 } else if m.alt { 2 } else { 0 });
+            // AI 질문: 새 질문이면 묻고, 같은 질문이면 고른 파일 열기
+            let asked = self.ask.as_ref().map(|r| r.question == self.query.trim()).unwrap_or(false);
+            if self.ask_mode && !asked && !self.query.trim().is_empty() {
+                self.start_ask(ui.ctx());
+            } else {
+                self.open_sel(if m.ctrl { 1 } else if m.alt { 2 } else { 0 });
+            }
             self.focus_search = true;
         }
         if has {
@@ -929,7 +988,8 @@ impl App {
         }
         if searching && n == 0 {
             let multi = self.query.split_whitespace().filter(|w| !w.starts_with('-') && !w.contains(':')).count() > 1;
-            if (res.content_done || self.tab != Tab::Content) && self.phrase && multi {
+            // AI 질문은 낱말 묶음을 띄어 쓴 그대로 찾지 않으므로 이 안내가 맞지 않음
+            if !self.ask_mode && (res.content_done || self.tab != Tab::Content) && self.phrase && multi {
                 self.center_msg(ui, "1F50E", "띄어 쓴 그대로 붙은 파일은 없어요", "낱말이 떨어져 있어도 되면 아래 단추를 누르세요");
                 let c = ui.max_rect().center() + Vec2::new(0.0, 40.0);
                 let r = Rect::from_center_size(c, Vec2::new(250.0, 40.0));
@@ -943,7 +1003,15 @@ impl App {
             }
             if res.content_done || self.tab != Tab::Content {
                 let conds_on = self.conds.active(now_secs()) || res.filter != self.filter();
-                let (title, sub) = if self.query.trim().is_empty() {
+                let (title, sub) = if self.ask_mode && self.ask.as_ref().is_some_and(|a| a.only.is_some()) {
+                    ("이 묶음으로 찾은 파일은 없어요", "위쪽 묶음 칩을 다시 누르면 전체 결과로 돌아감")
+                } else if self.ask_mode && self.ask.is_some() {
+                    if self.content_on {
+                        ("찾는 파일이 없어요", "질문을 바꿔 보거나 위쪽 조건 칩을 눌러 조건을 풀어 보세요")
+                    } else {
+                        ("찾는 파일이 없어요", "질문을 바꿔 보거나 위쪽 '문서 내용'을 켜면 문서 속 글자도 찾음")
+                    }
+                } else if self.query.trim().is_empty() {
                     ("조건에 맞는 파일이 없어요", "위쪽 칩을 눌러 조건을 하나씩 풀어 보세요")
                 } else if conds_on {
                     ("찾는 파일이 없어요", "조건(종류·확장자·크기·날짜)이나 위치를 풀어 보세요")
@@ -1652,8 +1720,11 @@ impl App {
 
     fn keys(&mut self, ctx: &egui::Context) {
         // 조건·고르기 창이 떠 있으면 Esc 는 그 창만 닫고, 글자·Enter 는 그 창의 칸으로
-        if self.popup_open {
+        if self.popup_open || self.ai_welcome {
             return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::A)) {
+            self.toggle_ask();
         }
         let n = self.view_len();
         let page_rows = ((self.view_h / if self.view == ViewMode::Cards { CARD_H } else { ROW_H }) as usize).max(1);
@@ -1864,6 +1935,8 @@ impl App {
                     self.section_places(ui);
                     ui.add_space(14.0);
                     self.section_content(ui);
+                    ui.add_space(14.0);
+                    self.section_ai(ui);
                     ui.add_space(14.0);
                     self.section_fast(ui);
                     ui.add_space(14.0);
@@ -2398,6 +2471,7 @@ impl eframe::App for App {
             self.maybe_search(now_t);
         }
         self.popup_open = egui::Popup::is_any_open(&ctx);
+        self.poll_ask(&ctx);
         let p = self.pal;
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, p.bg);
@@ -2406,6 +2480,9 @@ impl eframe::App for App {
         match self.page {
             Page::Search => {
                 egui::Panel::top("tools").exact_size(TOOLS_H).frame(Frame::NONE.fill(p.bg)).show(ui, |ui| self.tools_bar(ui));
+                if self.ask_mode {
+                    egui::Panel::top("ask").exact_size(ask::ASK_H).frame(Frame::NONE.fill(p.bg)).show(ui, |ui| self.ask_strip(ui));
+                }
                 if self.conds.active(now_secs()) {
                     egui::Panel::top("conds").exact_size(CONDS_H).frame(Frame::NONE.fill(p.bg)).show(ui, |ui| self.cond_chips(ui));
                 }
@@ -2419,6 +2496,7 @@ impl eframe::App for App {
                 egui::CentralPanel::no_frame().show(ui, |ui| self.welcome(ui));
             }
         }
+        self.ai_welcome_modal(&ctx);
         self.keys(&ctx);
         self.resize_edges(ui);
         // 잠깐 알림

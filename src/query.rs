@@ -8,6 +8,7 @@
 //! - `\` 또는 `/` 가 들어가면 경로에서 찾음 (`문서\계약`)
 //! - `ext:pdf;hwp` 또는 `확장자:pdf` 로 확장자 거르기, `-ext:tmp` 는 빼기
 //! - `size:>10mb` `크기:1mb~10mb` 로 크기, `date:2026.1.1~3.31` `날짜:지난달` 로 수정한 날짜 (cond.rs)
+//! - `kind:문서` `종류:그림` 으로 종류
 
 use memchr::memmem;
 
@@ -228,6 +229,8 @@ pub struct Query {
     pub size: Option<(u64, u64)>,
     /// 수정한 날짜 (이 시각부터, 이 시각 전까지) — 0이면 그쪽 끝 없음
     pub date: Option<(u32, u32)>,
+    /// 종류
+    pub kind: Option<Kind>,
     /// 내용 검색에 쓸 낱말·구절 (빼기·와일드카드·초성 제외)
     pub content_terms: Vec<String>,
     /// 띄어 쓴 그대로 찾기
@@ -242,6 +245,7 @@ impl Query {
         let mut not_exts: Vec<String> = Vec::new();
         let mut size: Option<(u64, u64)> = None;
         let mut date: Option<(u32, u32)> = None;
+        let mut kind_c: Option<Kind> = None;
         let mut content_terms = Vec::new();
         let mut parts: Vec<String> = Vec::new();
         let now = crate::index::now_secs();
@@ -278,6 +282,11 @@ impl Query {
                                     Some((a, b)) => (a.max(lo), b.min(hi)),
                                     None => (lo, hi),
                                 });
+                            }
+                        }
+                        CondOp::Kind if !neg => {
+                            if let Some(k) = Kind::parse(v) {
+                                kind_c = Some(k);
                             }
                         }
                         CondOp::Date if !neg => {
@@ -321,7 +330,7 @@ impl Query {
             }
             terms.insert(0, Term::new(TermKind::Phrase, false, &joined));
         }
-        Query { raw: raw.to_string(), terms, exts, not_exts, size, date, content_terms, phrase }
+        Query { raw: raw.to_string(), terms, exts, not_exts, size, date, kind: kind_c, content_terms, phrase }
     }
 
     /// 접은 이름 띠(fold.rs)에서 후보를 고를 무늬 — (무늬, 초성 띠인지). 없으면 전부 훑음
@@ -381,7 +390,7 @@ impl Query {
             }
         }
         // 낱말 모드에서 띄어쓰기가 새로 생기면 새 낱말 — 그래도 좁아지기만 함
-        if prev.exts != self.exts || prev.not_exts != self.not_exts || prev.size != self.size || prev.date != self.date {
+        if prev.exts != self.exts || prev.not_exts != self.not_exts || prev.size != self.size || prev.date != self.date || prev.kind != self.kind {
             return false;
         }
         true
@@ -393,6 +402,7 @@ enum CondOp {
     Ext,
     Size,
     Date,
+    Kind,
 }
 
 /// `ext:` `size:` `date:` 같은 조건 낱말이면 (종류, 값)
@@ -402,6 +412,7 @@ fn cond_op(body: &str) -> Option<(CondOp, &str)> {
         "ext" | "확장자" | "type" => CondOp::Ext,
         "size" | "크기" | "용량" => CondOp::Size,
         "date" | "dm" | "datemodified" | "날짜" | "수정" | "수정일" | "수정한날짜" => CondOp::Date,
+        "kind" | "종류" => CondOp::Kind,
         _ => return None,
     };
     Some((op, v))
@@ -635,6 +646,20 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// `문서`·`doc`·`그림`·`image` … → 종류
+    pub fn parse(s: &str) -> Option<Kind> {
+        Some(match s.trim().to_lowercase().as_str() {
+            "문서" | "doc" | "docs" | "document" | "documents" => Kind::Doc,
+            "폴더" | "folder" | "dir" | "directory" => Kind::Folder,
+            "그림" | "사진" | "이미지" | "image" | "images" | "img" | "picture" | "photo" => Kind::Image,
+            "동영상" | "영상" | "video" | "videos" | "movie" => Kind::Video,
+            "음악" | "소리" | "audio" | "music" | "sound" => Kind::Audio,
+            "압축" | "압축파일" | "archive" | "zip" => Kind::Archive,
+            "프로그램" | "app" | "apps" | "program" | "exe" => Kind::App,
+            _ => return None,
+        })
+    }
+
     pub const LIST: [Kind; 8] =
         [Kind::All, Kind::Doc, Kind::Folder, Kind::Image, Kind::Video, Kind::Audio, Kind::Archive, Kind::App];
     pub fn label(self) -> &'static str {

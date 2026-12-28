@@ -54,6 +54,10 @@ pub struct Settings {
     pub content_max_mb: u32,
     /// 그림·스캔 PDF 글자 판독 (윈도 내장 판독 기능)
     pub ocr: bool,
+    /// AI 질문으로 찾기 켜 둠 (검색창 옆 'AI 질문')
+    pub ai_mode: bool,
+    /// ChatGPT 플랜 사용 첫 안내를 봄
+    pub ai_welcomed: bool,
     /// 고속 색인(NTFS 직접 읽기) — 관리자 승인을 한 번 받아 도우미를 설치함
     pub fast_index: bool,
     pub theme: Theme,
@@ -102,6 +106,8 @@ impl Default for Settings {
             phrase: true,
             content_max_mb: 100,
             ocr: true,
+            ai_mode: false,
+            ai_welcomed: false,
             fast_index: false,
             theme: Theme::System,
             view: ViewMode::List,

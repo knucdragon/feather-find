@@ -71,6 +71,14 @@ impl Filter {
                 f.not_exts.push(e.clone());
             }
         }
+        if let Some(k) = q.kind {
+            if f.kind == Kind::All {
+                f.kind = k;
+            } else if f.kind != k && !f.exts.iter().any(|e| e == crate::cond::NO_EXT) {
+                // 화면 종류와 검색어 종류가 엇갈림 → 아무것도 안 맞게
+                f.exts = vec![crate::cond::NO_EXT.to_string()];
+            }
+        }
         f
     }
 

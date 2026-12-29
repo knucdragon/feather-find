@@ -5,6 +5,18 @@ use crate::search::{DirOrder, SortBy};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// 클라우드 드라이브(네이버웍스 W: 등) 파일을 결과에 보일지
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CloudShow {
+    /// 모두 보이기
+    All,
+    /// PC 폴더에 같은 파일(이름·크기)이 있으면 클라우드 쪽은 숨김 — 1:1 동기화한 폴더가 두 번 나오지 않게
+    #[default]
+    HideSynced,
+    /// 클라우드 드라이브 파일은 모두 숨김
+    Hide,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Theme {
     #[default]
@@ -77,6 +89,8 @@ pub struct Settings {
     /// 폴더·파일 차례 (섞어서·폴더 먼저·파일 먼저)
     pub dirs: DirOrder,
     pub show_system: bool,
+    /// 클라우드 드라이브 결과 보이기
+    pub cloud_results: CloudShow,
     /// Ctrl+Alt+F 로 불러오기
     pub hotkey: bool,
     pub autostart: bool,
@@ -121,6 +135,7 @@ impl Default for Settings {
             sort: SortBy::Relevance,
             dirs: DirOrder::Mixed,
             show_system: false,
+            cloud_results: CloudShow::HideSynced,
             hotkey: true,
             autostart: true,
             first_run_done: false,

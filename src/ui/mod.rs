@@ -14,7 +14,7 @@ use crate::index::{fl, now_secs};
 use crate::query::{Query, TermKind};
 use crate::scan::DriveKind;
 use crate::search::{DirOrder, Filter, Hit, SortBy, M_CONTENT, M_NAME};
-use crate::settings::{Theme, ViewMode};
+use crate::settings::{CloudShow, Theme, ViewMode};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, CornerRadius, Frame, Key, Margin, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use icons::Icons;
@@ -96,6 +96,8 @@ pub struct App {
     rr_confirm: bool,
     /// 관련도 순으로 다시 줄 세운 결과 (원래 결과 주소, 바꾼 결과)
     rel_view: Option<(usize, Arc<SearchRes>)>,
+    /// 동기화된 클라우드 파일을 뺀 결과 (원래 결과 주소, 표 판, 설정, 바꾼 결과)
+    cloud_view: Option<(usize, u64, CloudShow, Arc<SearchRes>)>,
     /// 자연어 검색 빛이 한 바퀴 돌기 시작한 때 (egui 시각)
     glow_t0: f64,
     query: String,
@@ -191,6 +193,7 @@ impl App {
             ai_welcome: false,
             rr_confirm: false,
             rel_view: None,
+            cloud_view: None,
             glow_t0: 0.0,
             eng,
             // 개발·시험용: 시작할 때 검색어 채우기
@@ -476,6 +479,75 @@ impl App {
     }
 
     // ───────────── 그리기 ─────────────
+
+    /// 설정에 따라 클라우드 드라이브(네이버웍스 W: 등) 결과를 숨김 — PC 폴더에 동기화된 것만, 또는 모두
+    fn apply_cloud_hide(&mut self) {
+        let Some(src) = self.res.clone() else { return };
+        let mode = self.eng.settings.read().cloud_results;
+        if mode == CloudShow::All || src.hits.is_empty() {
+            self.cloud_view = None;
+            return;
+        }
+        let cloud: Vec<bool> = {
+            let slots = self.eng.slots.read();
+            let n = slots.iter().map(|s| s.id as usize + 1).max().unwrap_or(0);
+            let mut v = vec![false; n];
+            for s in slots.iter() {
+                v[s.id as usize] = s.cfg.read().kind == crate::scan::DriveKind::Cloud;
+            }
+            v
+        };
+        let is_cloud = |slot: u16| cloud.get(slot as usize).copied().unwrap_or(false);
+        if !src.hits.iter().any(|h| is_cloud(h.slot)) {
+            return;
+        }
+        let twins = if mode == CloudShow::HideSynced {
+            match self.eng.twins() {
+                Some(t) => Some(t),
+                // 표를 만드는 중 — 다 되면 다시 그림
+                None => return,
+            }
+        } else {
+            None
+        };
+        let ver = twins.as_ref().map(|t| t.version).unwrap_or(0);
+        let ptr = Arc::as_ptr(&src) as usize;
+        if let Some((p, v, m, view)) = &self.cloud_view {
+            if *p == ptr && *v == ver && *m == mode {
+                self.res = Some(view.clone());
+                return;
+            }
+        }
+        let keep = |h: &Hit| -> bool {
+            if !is_cloud(h.slot) {
+                return true;
+            }
+            match &twins {
+                None => false,
+                Some(t) => {
+                    let same_gen = t.gens.get(h.slot as usize) == src.gens.get(h.slot as usize);
+                    !(same_gen && t.hide.contains(&(h.slot, h.idx)))
+                }
+            }
+        };
+        let hits: Vec<Hit> = src.hits.iter().copied().filter(|h| keep(h)).collect();
+        let view = if hits.len() == src.hits.len() {
+            src.clone()
+        } else {
+            let content_before = src.hits.iter().filter(|h| h.m & M_CONTENT != 0).count();
+            let content_after = hits.iter().filter(|h| h.m & M_CONTENT != 0).count();
+            let name_count = src.name_count.min(hits.len());
+            Arc::new(SearchRes {
+                content_count: src.content_count.saturating_sub(content_before - content_after),
+                name_count,
+                hits,
+                ..(*src).clone()
+            })
+        };
+        self.view_idx = None;
+        self.cloud_view = Some((ptr, ver, mode, view.clone()));
+        self.res = Some(view);
+    }
 
     fn title_bar(&mut self, ui: &mut Ui) {
         let p = self.pal;
@@ -2044,6 +2116,26 @@ impl App {
             for s in slots.iter() {
                 self.place_row(ui, s, &mut icons);
             }
+            // 클라우드 드라이브(네이버웍스 W: 등) 결과 — 1:1 동기화한 폴더가 두 번 나오지 않게
+            if slots.iter().any(|s| s.cfg.read().kind == DriveKind::Cloud) {
+                ui.add_space(10.0);
+                let cur = self.eng.settings.read().cloud_results;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("클라우드 드라이브 결과").font(theme::body(13.5)).color(p.text2));
+                    for (v, l) in [(CloudShow::HideSynced, "PC에 동기화된 것은 숨기기"), (CloudShow::Hide, "모두 숨기기"), (CloudShow::All, "모두 보이기")] {
+                        if chip_button(ui, &p, l, cur == v).clicked() && cur != v {
+                            self.eng.update_settings(|s| s.cloud_results = v);
+                            self.cloud_view = None;
+                        }
+                    }
+                });
+                let note = match cur {
+                    CloudShow::HideSynced => "PC 폴더에 같은 파일(이름·크기가 같음)이 있으면 클라우드 드라이브 쪽은 결과에서 뺌 — 1:1 동기화한 폴더는 PC 쪽만 보임, 동기화 안 한 파일은 그대로 보임",
+                    CloudShow::Hide => "클라우드 드라이브 파일은 결과에 보이지 않음 — 찾을 곳 목록에서 끄는 것과 달리 목록은 계속 최신으로 유지",
+                    CloudShow::All => "클라우드 드라이브와 동기화한 PC 폴더에 같은 파일이 있으면 두 번 보임",
+                };
+                ui.label(egui::RichText::new(note).font(theme::body(12.0)).color(p.text3));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let te = egui::TextEdit::singleline(&mut self.folder_input).hint_text("폴더 경로 (예: \\\\서버\\공유폴더, D:\\자료)").desired_width(ui.available_width() - 110.0);
@@ -2534,6 +2626,7 @@ impl eframe::App for App {
         }
         let old = self.res.clone();
         self.res = self.eng.result();
+        self.apply_cloud_hide();
         self.apply_relevance();
         self.keep_selection(old);
         if self.page == Page::Search {

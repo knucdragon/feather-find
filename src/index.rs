@@ -242,8 +242,11 @@ impl Segment {
         if path.len() + 1 == rp.len() && path_prefix_eq(rp, path) {
             return Some("");
         }
-        if path.len() >= rp.len() && path_prefix_eq(&path[..rp.len()], rp) {
-            return Some(&path[rp.len()..]);
+        // 뿌리 길이가 한글 글자 가운데에 걸리면 이 조각이 아님 (잘라 보면 멈춤)
+        if let (Some(head), Some(tail)) = (path.get(..rp.len()), path.get(rp.len()..)) {
+            if path_prefix_eq(head, rp) {
+                return Some(tail);
+            }
         }
         None
     }
@@ -747,6 +750,16 @@ mod tests {
         let win = s.add(0, &e("Windows", true));
         s.add(win, &e("notepad.exe", false));
         s
+    }
+
+    #[test]
+    fn relative_never_cuts_hangul() {
+        // 뿌리 길이가 다른 경로의 한글 글자 가운데에 걸려도 멈추지 않음
+        let s = Segment::new("/tmp/ffui/cloudW");
+        assert_eq!(s.relative("/tmp/ffui/docs/겸직/a.txt"), None);
+        assert_eq!(s.relative("/tmp/ffui/cloudW/겸직"), Some("겸직"));
+        let k = Segment::new("D:\\자료");
+        assert_eq!(k.relative("D:\\자룡"), None);
     }
 
     #[test]

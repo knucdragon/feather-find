@@ -181,6 +181,9 @@ pub struct Engine {
     req_tx: Sender<SearchReq>,
     cancel_content: AtomicBool,
     result: Mutex<Option<Arc<SearchRes>>>,
+    /// 동기화된 클라우드 파일 표 (PC 폴더에도 같은 파일이 있는 것)
+    twins: Mutex<Option<Arc<Twins>>>,
+    twins_busy: AtomicBool,
     repaint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     store_w: Mutex<Option<Store>>,
     store_r: Mutex<Option<Store>>,
@@ -265,6 +268,8 @@ impl Engine {
             req_tx,
             cancel_content: AtomicBool::new(false),
             result: Mutex::new(None),
+            twins: Mutex::new(None),
+            twins_busy: AtomicBool::new(false),
             repaint: Mutex::new(None),
             store_w: Mutex::new(store_w),
             store_r: Mutex::new(store_r),
@@ -1856,6 +1861,67 @@ impl Engine {
         self.repaint();
     }
 
+    /// 클라우드 드라이브 파일 가운데 PC 폴더에도 같은 파일(이름·크기)이 있는 것 — 1:1 동기화한 폴더가 결과에 두 번 나오지 않게.
+    /// 다 만든 표를 바로 돌려주고, 색인이 바뀌었으면 (30초에 한 번까지) 뒤에서 새로 만듦. 처음엔 None
+    pub fn twins(self: &Arc<Self>) -> Option<Arc<Twins>> {
+        let cur = self.twins.lock().clone();
+        let changes = self.changes.load(Ordering::Relaxed);
+        let stale = match &cur {
+            None => true,
+            Some(t) => t.changes != changes && t.at.elapsed() >= Duration::from_secs(30),
+        };
+        if stale && !self.twins_busy.swap(true, Ordering::SeqCst) {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                let t = me.build_twins(changes);
+                *me.twins.lock() = Some(Arc::new(t));
+                me.twins_busy.store(false, Ordering::SeqCst);
+                me.repaint();
+            });
+        }
+        cur
+    }
+
+    fn build_twins(&self, changes: u64) -> Twins {
+        let slots: Vec<Arc<Slot>> = self.slots.read().clone();
+        let n = slots.iter().map(|s| s.id as usize + 1).max().unwrap_or(0);
+        let mut gens = vec![u32::MAX; n];
+        let mut cloud = vec![false; n];
+        for s in &slots {
+            cloud[s.id as usize] = s.cfg.read().kind == DriveKind::Cloud;
+        }
+        let mut local: HashSet<u64> = HashSet::new();
+        if cloud.iter().any(|c| *c) {
+            for s in slots.iter().filter(|s| !cloud[s.id as usize]) {
+                let seg = s.seg.read();
+                for i in 1..seg.len() {
+                    if seg.flags[i] & (fl::DEAD | fl::DIR) != 0 || seg.size[i] == 0 {
+                        continue;
+                    }
+                    local.insert(twin_key(seg.name(i as u32), seg.size[i]));
+                }
+            }
+        }
+        let mut hide: HashSet<(u16, u32)> = HashSet::new();
+        for s in slots.iter().filter(|s| cloud[s.id as usize]) {
+            let seg = s.seg.read();
+            gens[s.id as usize] = seg.gen;
+            if local.is_empty() {
+                continue;
+            }
+            for i in 1..seg.len() {
+                if seg.flags[i] & (fl::DEAD | fl::DIR) != 0 || seg.size[i] == 0 {
+                    continue;
+                }
+                if local.contains(&twin_key(seg.name(i as u32), seg.size[i])) {
+                    hide.insert((s.id, i as u32));
+                }
+            }
+        }
+        let version = TWIN_VER.fetch_add(1, Ordering::Relaxed) + 1;
+        Twins { at: Instant::now(), changes, version, gens, hide }
+    }
+
     fn search_loop(self: Arc<Self>, rx: Receiver<SearchReq>) {
         let mut prev: Option<(Query, Filter, u64, Vec<Hit>)> = None;
         loop {
@@ -2439,4 +2505,28 @@ mod tests {
         std::env::remove_var("FF_ROOT");
         std::fs::remove_dir_all(&base).ok();
     }
+}
+
+/// 동기화된 클라우드 파일 표
+pub struct Twins {
+    at: Instant,
+    changes: u64,
+    /// 표를 새로 만들 때마다 늘어남 (화면이 다시 거를지 판단)
+    pub version: u64,
+    /// 슬롯마다 표를 만들 때의 색인 세대 (클라우드 슬롯만, 나머지는 u32::MAX)
+    pub gens: Vec<u32>,
+    /// 숨길 클라우드 항목 (슬롯, 번호)
+    pub hide: HashSet<(u16, u32)>,
+}
+
+static TWIN_VER: AtomicU64 = AtomicU64::new(0);
+
+/// 같은 파일인지 볼 열쇠 — 이름(영문 대소문자 무시)과 크기
+fn twin_key(name: &[u8], size: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ size.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }

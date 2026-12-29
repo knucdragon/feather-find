@@ -150,7 +150,15 @@ pub struct App {
     /// 설정: 내 이름 더하기 칸
     name_input: String,
     exclude_input: String,
-    last_live: f64,
+    /// 지금 보이는 결과를 다 찾은 때 (검색 번호, 시각) — 색인이 바뀌면 이때부터 잠시 뒤 다시 찾음
+    done_at: (u64, f64),
+    /// 조용히 다시 찾는 검색 번호 (멈춤 단추·'찾는 중' 표시를 띄우지 않음)
+    live_seq: u64,
+    /// 사용자가 멈춤 — 검색어·조건을 바꾸기 전까지 저절로 다시 찾지 않음
+    halted: bool,
+    /// 이번 화면 시각, 찾기 시작한 시각 (멈춤 단추는 잠시 넘게 걸릴 때만)
+    frame_t: f64,
+    busy_since: Option<f64>,
     scroll_off: f32,
     view_h: f32,
     want_scroll: Option<f32>,
@@ -234,7 +242,11 @@ impl App {
             name_input: String::new(),
             drag_release: None,
             exclude_input: String::new(),
-            last_live: 0.0,
+            done_at: (0, 0.0),
+            live_seq: 0,
+            halted: false,
+            frame_t: 0.0,
+            busy_since: None,
             scroll_off: 0.0,
             view_h: 400.0,
             want_scroll: None,
@@ -288,15 +300,25 @@ impl App {
             Some(s) => !same(s),
             None => true,
         };
-        // 색인이 바뀌면 2.5초에 한 번까지 결과를 새로 (새로 생긴 파일이 곧 보임)
-        if !need && self.is_search() {
-            if let Some(s) = &self.sent {
-                if s.1 != changes && now_t - self.last_live > 2.5 {
+        // 검색어·조건이 바뀌면 멈춤도 풀림
+        if need {
+            self.halted = false;
+        }
+        // 색인이 바뀌면 결과를 새로 (새로 생긴 파일이 곧 보임) — 지금 검색을 다 마친 뒤에만, 잠시 쉬었다가.
+        // 찾는 도중에 다시 시작하면 PC 파일이 쉬지 않고 바뀔 때 검색이 끝나지 않음
+        let mut quiet = false;
+        if !need && !self.halted && self.is_search() {
+            if let (Some(s), Some(r)) = (&self.sent, &self.res) {
+                let settled = r.seq == self.seq && r.content_done && self.done_at.0 == self.seq;
+                // 자연어 검색은 묶음이 많아 무거움 — 30초에 한 번까지
+                let gap = if self.ask_mode { 30.0 } else { (r.ms as f64 / 1000.0 * 4.0).max(2.5) };
+                if settled && s.1 != changes && now_t - self.done_at.1 > gap {
                     need = true;
+                    quiet = true;
                 }
             }
         }
-        // 결과가 옛 색인 번호를 들고 있으면 다시
+        // 결과가 옛 색인 번호를 들고 있으면 바로 다시
         if !need {
             if let Some(r) = &self.res {
                 if r.seq == self.seq && self.stale(r) {
@@ -307,7 +329,9 @@ impl App {
         if need {
             let text_changed = self.sent.as_ref().map(|s| !same(s)).unwrap_or(true);
             self.seq += 1;
-            self.last_live = now_t;
+            if quiet {
+                self.live_seq = self.seq;
+            }
             self.eng.submit(SearchReq {
                 seq: self.seq,
                 text: key.text.clone(),
@@ -317,6 +341,7 @@ impl App {
                 dirs: key.dirs,
                 content: key.content,
                 variants: key.variants.clone(),
+                quiet,
             });
             self.sent = Some((key, changes));
             // 색인이 바뀌었을 수 있음 — 미리 보기 글은 다시 읽음
@@ -326,6 +351,27 @@ impl App {
                 self.want_scroll = Some(0.0);
             }
         }
+    }
+
+    /// 보이는 검색이 아직 도는 중인지 (조용히 다시 찾기는 빼고) — 멈춤 단추를 띄움
+    fn search_busy(&self) -> bool {
+        if !self.is_search() || self.page != Page::Search {
+            return false;
+        }
+        let engine = match &self.res {
+            Some(r) if r.seq == self.seq => !r.content_done,
+            Some(_) => self.sent.is_some() && self.seq != self.live_seq,
+            None => self.sent.is_some(),
+        };
+        engine || self.ai_busy()
+    }
+
+    /// 검색 멈춤 — 문서 내용 찾기·ChatGPT 질문·2단계를 그만두고 찾은 데까지만
+    fn stop_search(&mut self) {
+        self.eng.stop_search();
+        self.halted = true;
+        self.stop_ai();
+        self.say("검색 멈춤 — 찾은 데까지만 보여 줌");
     }
 
     fn stale(&self, r: &SearchRes) -> bool {
@@ -660,7 +706,13 @@ impl App {
         }
         self.icons.paint(ui, if self.ask_mode { "2728" } else { "1F50D" }, Rect::from_center_size(egui::pos2(r.left() + 24.0, r.center().y), Vec2::splat(19.0)));
         let has = !self.query.is_empty();
-        let text_rect = Rect::from_min_max(egui::pos2(r.left() + 44.0, r.top() + 4.0), egui::pos2(r.right() - if has { 40.0 } else { 16.0 }, r.bottom() - 4.0));
+        // 찾는 중이면 '멈춤' 단추 (잠깐 만에 끝나는 검색에는 띄우지 않음)
+        let busy = self.busy_since.is_some_and(|t| self.frame_t - t > 0.35);
+        let stop_w = if busy { 70.0 } else { 0.0 };
+        let text_rect = Rect::from_min_max(
+            egui::pos2(r.left() + 44.0, r.top() + 4.0),
+            egui::pos2(r.right() - if has { 40.0 } else { 16.0 } - stop_w, r.bottom() - 4.0),
+        );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let hint_text = if self.ask_mode { "말로 찾아보세요 — 예: 작년 가을 투자심의 때 올린 발표자료 (Enter)" } else { "파일 이름이나 문서 속 글자를 찾아보세요" };
         let hint = egui::RichText::new(hint_text).color(p.text3).font(theme::body(15.5));
@@ -692,6 +744,22 @@ impl App {
                 self.open_sel(if m.ctrl { 1 } else if m.alt { 2 } else { 0 });
             }
             self.focus_search = true;
+        }
+        if busy {
+            let right = r.right() - if has { 40.0 } else { 12.0 };
+            let br = Rect::from_min_max(egui::pos2(right - 64.0, r.center().y - 13.0), egui::pos2(right, r.center().y + 13.0));
+            let resp = ui.interact(br, ui.scope_id().with("stop-search"), Sense::click());
+            ui.painter().rect_filled(br, 13, p.accent_soft);
+            if resp.hovered() {
+                ui.painter().rect_stroke(br, 13, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+            }
+            let sq = Rect::from_center_size(egui::pos2(br.left() + 17.0, br.center().y), Vec2::splat(9.0));
+            ui.painter().rect_filled(sq, 2, p.accent);
+            ui.painter().text(egui::pos2(br.left() + 27.0, br.center().y), Align2::LEFT_CENTER, "멈춤", theme::bold(12.5), p.accent);
+            if resp.on_hover_text("검색 멈춤 (Esc) — 지금까지 찾은 것만 보여 줌").clicked() {
+                self.stop_search();
+                self.focus_search = true;
+            }
         }
         if has {
             let c = Rect::from_center_size(egui::pos2(r.right() - 22.0, r.center().y), Vec2::splat(24.0));
@@ -1048,8 +1116,16 @@ impl App {
         let _ = busy;
         if let Some(r) = &self.res {
             if !r.recent && self.is_search() {
-                let s = if r.content_done { format!("{:.1}ms", r.ms) } else { "문서 내용 찾는 중…".into() };
-                ui.painter().text(egui::pos2(full.right() - 14.0, cy), Align2::RIGHT_CENTER, s, small, p.text3);
+                let (s, c) = if r.stopped {
+                    ("멈춤 — 찾은 데까지만".to_string(), p.warn)
+                } else if r.content_done {
+                    (format!("{:.1}ms", r.ms), p.text3)
+                } else if r.prog.1 > 1 {
+                    (format!("문서 내용 찾는 중… {}/{}", r.prog.0, r.prog.1), p.text3)
+                } else {
+                    ("문서 내용 찾는 중…".to_string(), p.text3)
+                };
+                ui.painter().text(egui::pos2(full.right() - 14.0, cy), Align2::RIGHT_CENTER, s, small, c);
             }
         }
     }
@@ -1949,6 +2025,9 @@ impl App {
         if esc {
             if self.page != Page::Search {
                 self.page = Page::Search;
+            } else if self.search_busy() {
+                // 찾는 중이면 먼저 멈춤 (한 번 더 누르면 검색어 지움)
+                self.stop_search();
             } else if !self.query.is_empty() {
                 self.query.clear();
             } else {
@@ -2624,8 +2703,14 @@ impl eframe::App for App {
                 theme::apply(&ctx, &self.pal);
             }
         }
+        self.frame_t = now_t;
         let old = self.res.clone();
         self.res = self.eng.result();
+        if let Some(r) = &self.res {
+            if r.seq == self.seq && r.content_done && self.done_at.0 != r.seq {
+                self.done_at = (r.seq, now_t);
+            }
+        }
         self.apply_cloud_hide();
         self.apply_relevance();
         self.keep_selection(old);
@@ -2635,6 +2720,15 @@ impl eframe::App for App {
         self.popup_open = egui::Popup::is_any_open(&ctx);
         self.poll_ask(&ctx);
         self.maybe_score(&ctx);
+        // 찾기가 길어지면 멈춤 단추 (찾는 동안 화면을 가끔 새로 그림)
+        if self.search_busy() {
+            if self.busy_since.is_none() {
+                self.busy_since = Some(now_t);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else {
+            self.busy_since = None;
+        }
         let p = self.pal;
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0, p.bg);

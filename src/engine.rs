@@ -100,11 +100,15 @@ pub struct SearchReq {
     pub content: bool,
     /// AI로 찾기 — 검색어 여러 개를 따로 찾아 합침 (비면 `text` 로 보통 검색)
     pub variants: Vec<String>,
+    /// 색인이 바뀌어 같은 검색을 다시 함 — 중간 결과는 내보내지 않고 다 찾은 것만 (목록이 들썩이지 않게)
+    pub quiet: bool,
 }
 
 /// 내용 결과 상한·시간 (찾는 대로 흘려 보내므로 넉넉히 — 결과가 잘리지 않게)
 const CONTENT_LIMIT: usize = 5000;
 const CONTENT_BUDGET: Duration = Duration::from_secs(4);
+/// 자연어 검색의 문서 내용 찾기 전체 시간 — 남은 시간을 남은 묶음에 나눠 씀 (묶음마다 0.4~1.5초)
+const ASK_CONTENT_TOTAL: Duration = Duration::from_secs(8);
 
 #[derive(Default, Clone)]
 pub struct SearchRes {
@@ -129,6 +133,10 @@ pub struct SearchRes {
     /// '최근에 고친 문서'에서 숨긴 수 (내가 고친 것, 다른 사람이 고친 것)
     pub hidden_mine: usize,
     pub hidden_others: usize,
+    /// 사용자가 멈춤 — 찾은 데까지만
+    pub stopped: bool,
+    /// 문서 내용 찾기 진행 (마친 묶음, 전체 묶음) — 자연어 검색
+    pub prog: (u16, u16),
 }
 
 /// 내용 색인 대기열 항목
@@ -180,6 +188,8 @@ pub struct Engine {
     ev_tx: Sender<WatchMsg>,
     req_tx: Sender<SearchReq>,
     cancel_content: AtomicBool,
+    /// 사용자가 '멈춤'을 누름 (지금 검색만)
+    stop_flag: AtomicBool,
     result: Mutex<Option<Arc<SearchRes>>>,
     /// 동기화된 클라우드 파일 표 (PC 폴더에도 같은 파일이 있는 것)
     twins: Mutex<Option<Arc<Twins>>>,
@@ -267,6 +277,7 @@ impl Engine {
             ev_tx,
             req_tx,
             cancel_content: AtomicBool::new(false),
+            stop_flag: AtomicBool::new(false),
             result: Mutex::new(None),
             twins: Mutex::new(None),
             twins_busy: AtomicBool::new(false),
@@ -1852,6 +1863,12 @@ impl Engine {
         let _ = self.req_tx.send(req);
     }
 
+    /// 지금 검색을 멈춤 — 문서 내용 찾기를 그만두고 찾은 데까지 결과로 내보냄
+    pub fn stop_search(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.cancel_content.store(true, Ordering::SeqCst);
+    }
+
     pub fn result(&self) -> Option<Arc<SearchRes>> {
         self.result.lock().clone()
     }
@@ -1933,6 +1950,7 @@ impl Engine {
                 req = r;
             }
             self.cancel_content.store(false, Ordering::SeqCst);
+            self.stop_flag.store(false, Ordering::SeqCst);
             let t0 = Instant::now();
             if !req.variants.is_empty() {
                 self.run_variants(&req, &rx, t0);
@@ -2015,7 +2033,9 @@ impl Engine {
                         let mut early = res.clone();
                         early.ms = t0.elapsed().as_secs_f32() * 1000.0;
                         early.content_done = !(req.content && !q.content_terms.is_empty());
-                        self.publish(early);
+                        if !req.quiet {
+                            self.publish(early);
+                        }
                         if !rx.is_empty() {
                             continue;
                         }
@@ -2030,9 +2050,10 @@ impl Engine {
                 self.publish(res);
                 continue;
             }
-            // 이름 결과 먼저 보여 주고, 내용 결과를 더함
-            let quick = res.clone();
-            self.publish(quick);
+            // 이름 결과 먼저 보여 주고, 내용 결과를 더함 (다시 찾기면 다 찾은 뒤 한 번에)
+            if !req.quiet {
+                self.publish(res.clone());
+            }
             // 내용 결과는 찾는 대로 흘려 보냄 (최근 문서부터) — 첫 묶음은 바로, 그다음은 0.12초마다
             let mut chits: Vec<ContentHit> = Vec::new();
             let mut shown = 0usize;
@@ -2041,7 +2062,7 @@ impl Engine {
             let truncated = match self.store_r.lock().as_ref() {
                 Some(s) => s.search_stream(&q.content_terms, CONTENT_LIMIT, CONTENT_BUDGET, &self.cancel_content, &mut |b| {
                     chits.extend_from_slice(b);
-                    if chits.len() > shown && (shown == 0 || last.elapsed() > Duration::from_millis(120)) {
+                    if !req.quiet && chits.len() > shown && (shown == 0 || last.elapsed() > Duration::from_millis(120)) {
                         let mut part = res.clone();
                         self.merge_content(&mut part, chits.clone(), now, &mut where_cache);
                         part.ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -2057,7 +2078,8 @@ impl Engine {
                 continue;
             }
             self.merge_content(&mut res, chits, now, &mut where_cache);
-            res.content_truncated = truncated;
+            res.stopped = self.stop_flag.load(Ordering::SeqCst);
+            res.content_truncated = truncated || res.stopped;
             res.content_done = true;
             res.ms = t0.elapsed().as_secs_f32() * 1000.0;
             self.publish(res);
@@ -2163,18 +2185,28 @@ impl Engine {
         let want = req.content && qs.iter().any(|q| !q.content_terms.is_empty());
         res.content_done = !want;
         res.ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.publish(res.clone());
-        if !want {
-            return;
-        }
         // 내용: 묶음마다 차례로 — 같은 파일은 나온 횟수를 더함
         let n = qs.iter().filter(|q| !q.content_terms.is_empty()).count().max(1) as u32;
-        let budget = (CONTENT_BUDGET / n).max(Duration::from_millis(1500));
+        res.prog = (0, n as u16);
+        if !want {
+            self.publish(res);
+            return;
+        }
+        if !req.quiet {
+            self.publish(res.clone());
+        }
+        let c0 = Instant::now();
         let mut all: Vec<ContentHit> = Vec::new();
         let mut at: HashMap<String, usize> = HashMap::new();
         let mut where_cache = HashMap::new();
         let mut truncated = false;
-        for q in qs.iter().filter(|q| !q.content_terms.is_empty()) {
+        for (k, q) in qs.iter().filter(|q| !q.content_terms.is_empty()).enumerate() {
+            // 멈춤 — 남은 묶음은 건너뜀
+            if self.stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let left = n.saturating_sub(k as u32).max(1);
+            let budget = (ASK_CONTENT_TOTAL.saturating_sub(c0.elapsed()) / left).clamp(Duration::from_millis(400), Duration::from_millis(1500));
             let found = match self.store_r.lock().as_ref() {
                 Some(s) => s.search(&q.content_terms, CONTENT_LIMIT, budget, &self.cancel_content),
                 None => (Vec::new(), false),
@@ -2192,13 +2224,18 @@ impl Engine {
             if !rx.is_empty() {
                 return;
             }
-            let mut part = res.clone();
-            self.merge_content(&mut part, all.clone(), now, &mut where_cache);
-            part.ms = t0.elapsed().as_secs_f32() * 1000.0;
-            self.publish(part);
+            if !req.quiet && !self.stop_flag.load(Ordering::SeqCst) {
+                let mut part = res.clone();
+                self.merge_content(&mut part, all.clone(), now, &mut where_cache);
+                part.prog = ((k + 1) as u16, n as u16);
+                part.ms = t0.elapsed().as_secs_f32() * 1000.0;
+                self.publish(part);
+            }
         }
         self.merge_content(&mut res, all, now, &mut where_cache);
-        res.content_truncated = truncated;
+        res.stopped = self.stop_flag.load(Ordering::SeqCst);
+        res.prog = (n as u16, n as u16);
+        res.content_truncated = truncated || res.stopped;
         res.content_done = true;
         res.ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.publish(res);
@@ -2403,6 +2440,7 @@ mod tests {
             dirs: DirOrder::Mixed,
             content: false,
             variants: v.iter().map(|x| x.to_string()).collect(),
+            quiet: false,
         };
         eng.submit(req(900, &["seed lab", "운영계획 ext:txt", "없는낱말"]));
         assert!(wait(&|| eng.result().map(|r| r.seq == 900 && r.content_done).unwrap_or(false)), "묶음 검색");
@@ -2413,6 +2451,15 @@ mod tests {
         assert!(wait(&|| eng.result().map(|r| r.seq == 901).unwrap_or(false)));
         // 조건은 첫 묶음 것이 함께 걸리지 않음 — 묶음마다 자기 조건 (file1·file1x 11개, file2 는 작년 것 없음)
         assert_eq!(eng.result().unwrap().hits.len(), 11);
+        // 멈춤은 그때 검색에만 — 다음 검색(조용히 다시 찾기)은 멈추지 않고 다 찾은 것 하나만 내보냄
+        eng.stop_search();
+        let mut q = req(902, &["seed lab"]);
+        q.quiet = true;
+        eng.submit(q);
+        assert!(wait(&|| eng.result().map(|r| r.seq == 902).unwrap_or(false)), "조용히 다시 찾기");
+        let r = eng.result().unwrap();
+        assert!(r.content_done && !r.stopped);
+        assert_eq!(r.hits.len(), 1);
         // 숨겨 두면 반납, 그동안도 검색은 됨 (띠 없이)
         eng.set_visible(false);
         eng.maybe_trim(0);

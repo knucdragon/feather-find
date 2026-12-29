@@ -406,6 +406,30 @@ impl App {
         }
     }
 
+    /// ChatGPT가 질문·후보를 읽는 중인지 (멈춤 단추를 띄움)
+    pub(super) fn ai_busy(&self) -> bool {
+        self.ask_mode && self.ask.as_ref().is_some_and(|r| matches!(r.status, AskStatus::Thinking) || matches!(r.judge, Judge::Reading(_)))
+    }
+
+    /// 멈춤 — ChatGPT 질문 읽기·2단계를 그만둠 (질문은 바로 해석한 낱말로 계속 보임). 2단계는 '다시 매기기'로 이어서
+    pub(super) fn stop_ai(&mut self) {
+        let judge_on = self.eng.settings.read().ai_rerank && self.ai.signed_in();
+        let Some(run) = self.ask.as_mut() else { return };
+        if matches!(run.status, AskStatus::Thinking) {
+            run.rx = None;
+            run.status = AskStatus::Failed(AiError::Stopped);
+        }
+        match run.judge {
+            Judge::Reading(_) => {
+                run.jg_rx = None;
+                run.judge = Judge::Failed(AiError::Stopped);
+            }
+            // 문서 내용을 다 찾으면 2단계가 저절로 시작되지 않게
+            Judge::Idle if judge_on && matches!(run.status, AskStatus::Done) => run.judge = Judge::Failed(AiError::Stopped),
+            _ => {}
+        }
+    }
+
     /// AI·관련도 계산이 돌고 있는지 (검색창 빛이 숨 쉬듯)
     fn nl_busy(&self) -> bool {
         self.ask.as_ref().is_some_and(|r| matches!(r.status, AskStatus::Thinking) || r.sc_rx.is_some() || matches!(r.judge, Judge::Reading(_)))
@@ -618,9 +642,17 @@ impl App {
                 let dots = ".".repeat(1 + (ctx.input(|i| i.time) * 3.0) as usize % 3);
                 let scoring = run.sc_rx.is_some();
                 let rated = !run.rel_local.is_empty();
+                // 지금 질문으로 문서 내용을 찾는 중 (묶음 진행)
+                let finding = self.res.as_ref().filter(|r| r.seq == self.seq && self.seq != self.live_seq && !r.content_done).map(|r| r.prog);
                 match &run.status {
                     AskStatus::Thinking => (format!("ChatGPT가 질문을 읽는 중{dots}"), p.text2, Some(plan)),
+                    _ if finding.is_some() => {
+                        let (k, n) = finding.unwrap_or_default();
+                        let s = if n > 1 { format!("문서 내용 찾는 중 {k}/{n}{dots}") } else { format!("문서 내용 찾는 중{dots}") };
+                        (s, p.text2, Some(plan))
+                    }
                     _ if scoring => (format!("관련도 매기는 중{dots}"), p.text2, Some(plan)),
+                    AskStatus::Failed(AiError::Stopped) => ("ChatGPT 질문 읽기를 멈춤 — 바로 해석한 낱말로 찾음".to_string(), p.text2, Some(plan)),
                     AskStatus::Failed(e) => (e.message(), p.danger, Some(plan)),
                     AskStatus::Local => (if rated { "바로 해석해 관련도 순으로" } else { "바로 해석해 찾음" }.to_string(), p.text2, Some(plan)),
                     AskStatus::Done => {
@@ -631,6 +663,7 @@ impl App {
                                 let jn = if jn.is_empty() { &note } else { jn };
                                 (format!("AI가 관련도를 매겼어요 · {jn}"), p.text, Some(plan))
                             }
+                            Judge::Failed(AiError::Stopped) => ("2단계 멈춤 — '다시 매기기'로 이어서 할 수 있어요".to_string(), p.text2, Some(plan)),
                             Judge::Failed(e) => (format!("2단계 못 함 — {}", e.message()), p.danger, Some(plan)),
                             Judge::Idle | Judge::Skipped => (note, p.text, Some(plan)),
                         }
@@ -638,6 +671,9 @@ impl App {
                 }
             }
         };
+        // 멈춘 검색이면 찾은 데까지라는 것을 덧붙임
+        let stopped = self.ask.is_some() && self.res.as_ref().is_some_and(|r| r.seq == self.seq && r.stopped);
+        let head = if stopped && head_col != p.danger && !head.contains("멈춤") { format!("{head} · 문서 내용은 멈춘 데까지") } else { head };
         let font = if head_col == p.text { theme::bold(13.0) } else { theme::body(13.0) };
         let max_head = if plan.is_some() { (room - x).min(300.0) } else { room - x };
         let job = single_line(&head, font, head_col, max_head.max(40.0), false);

@@ -74,6 +74,8 @@ pub enum AiError {
     Unavailable,
     /// 로그인 취소
     Cancelled,
+    /// 사용자가 검색을 멈춤
+    Stopped,
     /// 네트워크
     Network(String),
     /// 그 밖 (코드, 설명)
@@ -91,6 +93,7 @@ impl AiError {
             AiError::UsageLimit => "사용량 한도에 닿았어요 — ChatGPT 플랜이나 이 앱에 정한 한도일 수 있어요".into(),
             AiError::Unavailable => "ChatGPT를 잠시 쓸 수 없어요 — 조금 뒤 다시 해 보세요".into(),
             AiError::Cancelled => "로그인을 취소했어요".into(),
+            AiError::Stopped => "멈췄어요".into(),
             AiError::Network(m) => format!("인터넷 연결을 확인해 주세요 ({m})"),
             AiError::Other(c, m) if m.is_empty() => format!("ChatGPT 오류: {c}"),
             AiError::Other(c, m) => format!("ChatGPT 오류: {c} — {m}"),

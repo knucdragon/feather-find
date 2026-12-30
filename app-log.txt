@@ -1,0 +1,4 @@
+[1798606320] 화면을 띄우지 못함: egui_glow: OpenGL: egui_glow requires opengl 2.0+. 
+[1798606320] DirectX 로 다시 띄움: true
+[1798606426] 화면을 띄우지 못함: egui_glow: OpenGL: egui_glow requires opengl 2.0+. 
+[1798606426] DirectX 로 다시 띄움: true

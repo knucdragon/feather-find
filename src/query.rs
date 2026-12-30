@@ -135,6 +135,8 @@ fn place_score(orig: &[u8], pos: usize, first_q: u8, exact: bool, stem_exact: bo
 
 impl Term {
     fn new(kind: TermKind, neg: bool, text: &str) -> Term {
+        // 두 글자 이하 한글 낱말은 띄어쓰기를 넘어 맞추지 않음 ('보고 결과'의 '고결' 같은 엉뚱한 맞춤을 막음)
+        let kind = if kind == TermKind::Phrase && crate::content::short_hangul(text) { TermKind::Sub } else { kind };
         let lower = lower_ascii(text);
         let (bytes, chars): (Vec<u8>, Vec<char>) = if kind == TermKind::Phrase {
             let mut b = Vec::new();
@@ -765,6 +767,15 @@ mod tests {
         assert!(m("\"seed lab\"", "2026 Seed Lab 발표.pptx"));
         assert!(m("보고서 -초안", "결과 보고서.hwp"));
         assert!(!m("보고서 -초안", "보고서 초안.hwp"));
+    }
+
+    #[test]
+    fn short_hangul_is_literal() {
+        // 두 글자 한글은 낱말 경계를 넘어 맞추지 않음, 긴 말은 띄어쓰기가 달라도
+        assert!(!mm("고결", "보고 결과.hwp", true));
+        assert!(mm("고결", "고결 계약서.hwp", true));
+        assert!(mm("고결", "주식회사고결.pdf", true));
+        assert!(mm("기술이전", "기술 이전 계약.hwp", true));
     }
 
     #[test]

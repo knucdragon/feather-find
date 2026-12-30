@@ -114,9 +114,35 @@ pub fn num(n: u64) -> String {
     out
 }
 
+/// 남은 시간 — "1분 안", "약 25분", "약 2시간 10분", "약 3일"
+pub fn eta(secs: u64) -> String {
+    let m = secs.div_ceil(60);
+    if m <= 1 {
+        "1분 안".into()
+    } else if m < 60 {
+        format!("약 {m}분")
+    } else if m < 48 * 60 {
+        // 시간 단위에서는 10분 단위로 (너무 자주 바뀌지 않게)
+        let m10 = m.div_ceil(10) * 10;
+        let (h, r) = (m10 / 60, m10 % 60);
+        if r == 0 { format!("약 {h}시간") } else { format!("약 {h}시간 {r}분") }
+    } else {
+        format!("약 {}일", m.div_ceil(60 * 24))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn etas() {
+        assert_eq!(eta(30), "1분 안");
+        assert_eq!(eta(25 * 60), "약 25분");
+        assert_eq!(eta(2 * 3600 + 7 * 60), "약 2시간 10분");
+        assert_eq!(eta(3 * 3600), "약 3시간");
+        assert_eq!(eta(3 * 86400), "약 3일");
+    }
 
     #[test]
     fn dates() {

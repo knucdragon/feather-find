@@ -18,6 +18,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// 엑셀 읽는 방식 판 (2: 행 차례·숫자 칸)
+const XLSX_VER: i64 = 2;
 pub const ST_OK: i64 = 1;
 pub const ST_EMPTY: i64 = 2;
 pub const ST_FAILED: i64 = 3;
@@ -130,6 +132,18 @@ fn token(g: u64, out: &mut String) {
     }
 }
 
+/// 두 글자 이하 한글 낱말 — 띄어쓰기를 넘어 맞추지 않고 쓴 그대로만 찾음
+/// ('보고 결과'를 붙이면 '고결'이 되는 것처럼, 짧은 말은 낱말 경계를 넘는 엉뚱한 맞춤이 많음)
+pub fn short_hangul(t: &str) -> bool {
+    let t = t.trim();
+    let n = t.chars().count();
+    (1..=2).contains(&n) && t.chars().all(|c| ('가'..='힣').contains(&c))
+}
+
+fn short_hangul_bytes(t: &[u8]) -> bool {
+    std::str::from_utf8(t).map(short_hangul).unwrap_or(false)
+}
+
 /// 검색어 하나 → 띄어쓰기 뺀 소문자 바이트
 pub fn norm_term(t: &str) -> String {
     t.chars().filter(|c| !is_joiner(*c)).map(fold).collect()
@@ -231,7 +245,9 @@ pub fn verify_count(text: &str, terms: &[Vec<u8>], buf: &mut Vec<u8>) -> Option<
     normalize_fast(text, buf);
     let mut count = 0u32;
     for t in terms.iter().filter(|t| !t.is_empty()) {
-        let n = memchr::memmem::find_iter(buf, t).take(1000).count() as u32;
+        // 짧은 한글은 원래 글에서 쓴 그대로
+        let hay: &[u8] = if short_hangul_bytes(t) { text.as_bytes() } else { buf };
+        let n = memchr::memmem::find_iter(hay, t).take(1000).count() as u32;
         if n == 0 {
             return None;
         }
@@ -288,10 +304,16 @@ pub fn verify(text: &str, terms: &[Vec<u8>]) -> Option<(u32, String, Vec<(usize,
         }
         let f = memchr::memmem::Finder::new(t);
         let mut any = false;
-        for p in f.find_iter(&norm) {
+        let lit = short_hangul_bytes(t);
+        let hay: &[u8] = if lit { text.as_bytes() } else { &norm };
+        for p in f.find_iter(hay) {
             any = true;
             count += 1;
             if occ.len() < 200 {
+                if lit {
+                    occ.push((p, p + t.len()));
+                    continue;
+                }
                 let s = map[p] as usize;
                 let last = map[p + t.len() - 1] as usize;
                 let e = last + text[last..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -351,9 +373,15 @@ pub fn passages(text: &str, terms: &[Vec<u8>], max: usize) -> (u32, Vec<(String,
     let mut occ: Vec<(usize, usize)> = Vec::new();
     let mut count = 0u32;
     for t in terms.iter().filter(|t| !t.is_empty()) {
-        for p in memchr::memmem::find_iter(&norm, t) {
+        let lit = short_hangul_bytes(t);
+        let hay: &[u8] = if lit { text.as_bytes() } else { &norm };
+        for p in memchr::memmem::find_iter(hay, t) {
             count += 1;
             if occ.len() < 2000 {
+                if lit {
+                    occ.push((p, p + t.len()));
+                    continue;
+                }
                 let s = map[p] as usize;
                 let last = map[p + t.len() - 1] as usize;
                 let e = last + text[last..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -452,8 +480,15 @@ impl Store {
              CREATE INDEX IF NOT EXISTS docs_name ON docs(name, size, mtime);
              CREATE TABLE IF NOT EXISTS body(id INTEGER PRIMARY KEY, z BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS boxes(id INTEGER PRIMARY KEY, z BLOB NOT NULL);
-             CREATE VIRTUAL TABLE IF NOT EXISTS grams USING fts5(t, content='', contentless_delete=1, detail=none, tokenize='ascii');",
+             CREATE VIRTUAL TABLE IF NOT EXISTS grams USING fts5(t, content='', contentless_delete=1, detail=none, tokenize='ascii');
+             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);",
         )?;
+        // 엑셀 읽는 방식이 바뀌면 (행 차례·숫자 칸) 한 번 다시 읽게 — 고친 시각을 0으로 두면 다음 맞춰 보기 때 대기열로
+        let xv: i64 = conn.query_row("SELECT v FROM meta WHERE k = 'xlsx'", [], |r| r.get(0)).unwrap_or(0);
+        if xv < XLSX_VER {
+            conn.execute("UPDATE docs SET mtime = 0 WHERE lower(path) LIKE '%.xlsx' OR lower(path) LIKE '%.xlsm' OR lower(path) LIKE '%.xltx'", [])?;
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('xlsx', ?1)", [XLSX_VER])?;
+        }
         Ok(Store { conn })
     }
 
@@ -461,6 +496,22 @@ impl Store {
         self.conn
             .query_row("SELECT COUNT(*) FROM docs WHERE status = ?1", [ST_OK], |r| r.get::<_, i64>(0))
             .unwrap_or(0) as u64
+    }
+
+    /// 상태별 문서 수 — [전체, 읽음, 글자 없음, 못 읽음, 건너뜀]
+    pub fn status_counts(&self) -> [u64; 5] {
+        let mut out = [0u64; 5];
+        if let Ok(mut st) = self.conn.prepare("SELECT status, COUNT(*) FROM docs GROUP BY status") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                for (k, n) in rows.flatten() {
+                    out[0] += n as u64;
+                    if (1..=4).contains(&k) {
+                        out[k as usize] += n as u64;
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn count_src(&self, src: u8) -> u64 {
@@ -751,9 +802,43 @@ mod tests {
         assert_eq!(&snip[s..e], "SEED Lab");
         assert!(verify(text, &[norm_term("기술이전").into_bytes()]).is_some());
         assert!(verify(text, &[norm_term("없는말").into_bytes()]).is_none());
+        // 두 글자 한글은 낱말 경계를 넘지 않음 ('보고 결과' ≠ '고결'), 붙어 있으면 찾음
+        let mut buf = Vec::new();
+        assert!(verify_count("회의 보고 결과 정리", &[norm_term("고결").into_bytes()], &mut buf).is_none());
+        assert!(verify("회의 보고 결과 정리", &[norm_term("고결").into_bytes()]).is_none());
+        assert_eq!(verify_count("주식회사고결 계약, 고결 대표", &[norm_term("고결").into_bytes()], &mut buf), Some(2));
+        assert_eq!(passages("보고 결과 / 고결 계약", &[norm_term("고결").into_bytes()], 3).0, 1);
         // 한 글자 한글은 낱자 조각으로
         assert_eq!(query_grams(&["법".into()]).len(), 1);
         assert!(query_grams(&["a".into()]).is_empty());
+    }
+
+    /// 엑셀 읽는 방식이 바뀌면 엑셀만 다시 읽게 (고친 시각 0), 한 번만 · 상태별 개수
+    #[test]
+    fn xlsx_reread_once_and_counts() {
+        let dir = std::env::temp_dir().join(format!("ffxl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("c.db");
+        {
+            let s = Store::open(&db).unwrap();
+            s.put("C:\\a\\연락처.xlsx", 10, 111, ST_OK, "이창용", "", src::DOC).unwrap();
+            s.put("C:\\a\\보고.hwp", 20, 222, ST_OK, "보고", "", src::DOC).unwrap();
+            s.put("C:\\a\\깨짐.pdf", 30, 333, ST_FAILED, "", "손상", src::DOC).unwrap();
+            assert_eq!(s.status_counts(), [3, 2, 0, 1, 0]);
+            // 처음 연 DB는 이미 새 판으로 표시 — 다시 읽을 것 없음
+            assert_eq!(s.lookup("C:\\a\\연락처.xlsx").unwrap().2, 111);
+            // 옛 판인 척
+            s.conn.execute("UPDATE meta SET v = 1 WHERE k = 'xlsx'", []).unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.lookup("C:\\a\\연락처.xlsx").unwrap().2, 0, "엑셀은 다시 읽게");
+        assert_eq!(s.lookup("C:\\a\\보고.hwp").unwrap().2, 222, "다른 문서는 그대로");
+        s.put("C:\\a\\연락처.xlsx", 10, 111, ST_OK, "이창용 010-1234-5678", "", src::DOC).unwrap();
+        drop(s);
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.lookup("C:\\a\\연락처.xlsx").unwrap().2, 111, "한 번만");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 내용 검색 측정 — `cargo test --release bench_content -- --ignored --nocapture`

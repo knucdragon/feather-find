@@ -50,7 +50,7 @@ pub enum Judge {
 }
 
 type JudgeRx = crossbeam_channel::Receiver<Result<rerank::Scores, AiError>>;
-type ScoreRx = crossbeam_channel::Receiver<Vec<(String, f32)>>;
+type ScoreRx = crossbeam_channel::Receiver<Vec<(String, f32, Option<ai::answer::Found>)>>;
 
 pub struct AskRun {
     pub question: String,
@@ -62,6 +62,10 @@ pub struct AskRun {
     pub only: Option<usize>,
     /// PC 안 관련도 — 경로 → %
     rel_local: HashMap<String, f32>,
+    /// 정보 찾기 답 — 경로 → 찾은 번호·주소와 근거 글
+    pub answers: HashMap<String, ai::answer::Found>,
+    /// 2단계 AI가 찾은 답 — 경로 → 값
+    ai_answers: HashMap<String, String>,
     /// AI 관련도 — 경로 → (%, 까닭)
     rel_ai: HashMap<String, (f32, String)>,
     /// 후보 정보 (2단계에 보낼 것)
@@ -76,6 +80,16 @@ pub struct AskRun {
 }
 
 impl AskRun {
+    /// 2단계 AI가 이 문서에서 찾은 답
+    pub fn ai_answer(&self, path: &str) -> Option<String> {
+        self.ai_answers.get(path).cloned()
+    }
+
+    /// PC 안 관련도를 매긴 문서인지
+    pub fn scored(&self, path: &str) -> bool {
+        self.rel_local.contains_key(path)
+    }
+
     pub fn plan(&self) -> &Plan {
         self.ai.as_ref().unwrap_or(&self.local)
     }
@@ -113,6 +127,8 @@ impl App {
             rx: None,
             only: None,
             rel_local: HashMap::new(),
+            answers: HashMap::new(),
+            ai_answers: HashMap::new(),
             rel_ai: HashMap::new(),
             info: HashMap::new(),
             sc_rx: None,
@@ -151,14 +167,29 @@ impl App {
         if let Some(run) = self.ask.as_mut() {
             if let Some(rx) = &run.rx {
                 match rx.try_recv() {
-                    Ok(Ok(plan)) => {
+                    Ok(Ok(mut plan)) => {
+                        // ChatGPT가 '찾는 정보'를 빠뜨려도 질문에서 알아낸 것은 씀 (낱말 묶음에 섞인 정보 낱말은 뺌)
+                        if plan.wants.is_empty() && !run.local.wants.is_empty() {
+                            plan.wants = run.local.wants.clone();
+                            for q in plan.queries.iter_mut() {
+                                *q = q.split_whitespace().filter(|w| ai::answer::intent_of(w).is_none()).collect::<Vec<_>>().join(" ");
+                            }
+                            plan.queries.retain(|q| !q.is_empty());
+                            plan.queries.dedup();
+                            plan.concepts.retain(|c| !c.words.iter().all(|w| ai::answer::intent_of(w).is_some_and(|x| x.1 == ai::answer::Role::Drop)));
+                            if plan.queries.is_empty() {
+                                plan.queries = run.local.queries.clone();
+                            }
+                        }
                         run.ai = Some(plan);
                         run.only = None;
                         run.status = AskStatus::Done;
                         run.rx = None;
                         // 새 계획(개념)으로 관련도를 다시
                         run.rel_local.clear();
+                        run.answers.clear();
                         run.rel_ai.clear();
+                        run.ai_answers.clear();
                         run.info.clear();
                         run.sc_rx = None;
                         run.scored_ptr = 0;
@@ -186,8 +217,11 @@ impl App {
                 match rx.try_recv() {
                     Ok(v) => {
                         let first = run.rel_local.is_empty();
-                        for (path, sc) in v {
-                            run.rel_local.insert(path, sc);
+                        for (path, sc, found) in v {
+                            run.rel_local.insert(path.clone(), sc);
+                            if let Some(f) = found {
+                                run.answers.insert(path, f);
+                            }
                         }
                         run.sc_rx = None;
                         run.scored_ptr = 0;
@@ -211,6 +245,11 @@ impl App {
                         for (k, v, why) in sc.scores {
                             if let Some(path) = run.judge_paths.get(k) {
                                 run.rel_ai.insert(path.clone(), (v, why));
+                            }
+                        }
+                        for (k, a) in sc.answers {
+                            if let Some(path) = run.judge_paths.get(k) {
+                                run.ai_answers.insert(path.clone(), a);
                             }
                         }
                         run.judge = Judge::Done(sc.note);
@@ -260,8 +299,11 @@ impl App {
         }
         let Some(res) = self.res.clone() else { return };
         let ptr = Arc::as_ptr(&res) as usize;
-        let (concepts, want) = match self.ask.as_ref() {
-            Some(run) if !matches!(run.status, AskStatus::Thinking) && run.sc_rx.is_none() && run.scored_ptr != ptr => (run.plan().concepts.clone(), run.variants()),
+        let (concepts, want, wants, terms) = match self.ask.as_ref() {
+            Some(run) if !matches!(run.status, AskStatus::Thinking) && run.sc_rx.is_none() && run.scored_ptr != ptr => {
+                let pl = run.plan();
+                (pl.concepts.clone(), run.variants(), pl.wants.clone(), pl.answer_terms())
+            }
             _ => return,
         };
         // 지금 계획으로 찾은 결과가 (문서 내용까지) 다 모였을 때
@@ -296,7 +338,7 @@ impl App {
             let (tx, rx) = crossbeam_channel::bounded(1);
             let c = ctx.clone();
             std::thread::spawn(move || {
-                let v = score::score_all(&db, &concepts, &items);
+                let v = score::score_all(&db, &concepts, &wants, &terms, &items);
                 let _ = tx.send(v);
                 c.request_repaint();
             });
@@ -321,6 +363,8 @@ impl App {
             return;
         }
         let terms: Vec<String> = run.plan().concepts.iter().flat_map(|c| c.words.clone()).collect();
+        // PC 안에서 찾은 '질문에 맞는 곳'(답 근거 글)을 본문 일부 앞에 — AI가 답을 읽을 수 있게
+        let passages: Vec<String> = paths.iter().map(|p| run.answers.get(p).map(|f| f.context.clone()).unwrap_or_default()).collect();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let g = self.ai.clone();
         let question = run.question.clone();
@@ -330,6 +374,9 @@ impl App {
         std::thread::spawn(move || {
             // 본문 일부는 색인해 둔 글에서만 (파일을 새로 열거나 내려받지 않음)
             rerank::fill_text(&db, &mut cands, &send_paths, &terms);
+            for (c, ps) in cands.iter_mut().zip(&passages) {
+                rerank::with_passage(c, ps);
+            }
             let r = ai::ask_judge(&g, &question, &cands, now_secs());
             let _ = tx.send(r);
             c.request_repaint();
@@ -404,6 +451,27 @@ impl App {
         } else {
             (p.bg_bar, p.text3)
         }
+    }
+
+    /// 질문 줄에 보일 바로 답 — "이창용 휴대폰 번호 010-… · 비상연락망.xlsx" (위쪽 30개 안)
+    fn top_answer(&mut self) -> Option<String> {
+        let run = self.ask.as_ref().filter(|_| self.ask_mode)?;
+        if run.plan().wants.is_empty() || run.answers.is_empty() || run.sc_rx.is_some() {
+            return None;
+        }
+        let who = run.plan().subjects().into_iter().next().unwrap_or_default();
+        let n = self.view_len().min(30);
+        for i in 0..n {
+            let Some(h) = self.hit_at(i) else { break };
+            let Some(row) = self.row(&h) else { continue };
+            let Some(f) = self.ask.as_ref().and_then(|r| r.answers.get(&row.path)) else { continue };
+            if !f.near {
+                continue;
+            }
+            let vals = f.items.iter().map(|(w, v)| format!("{} {v}", w.label())).collect::<Vec<_>>().join(" · ");
+            return Some(format!("{who} {vals} — {}", row.name));
+        }
+        None
     }
 
     /// ChatGPT가 질문·후보를 읽는 중인지 (멈춤 단추를 띄움)
@@ -627,6 +695,8 @@ impl App {
         let room = rx - 8.0;
         let mut toggle_only: Option<usize> = None;
         let mut retry = false;
+        // 정보 찾기: 관련도 순 위쪽에서 이름 곁에 답이 있는 첫 문서 → 질문 줄에 바로 답
+        let top_answer = self.top_answer();
         let (head, head_col, plan): (String, Color32, Option<Plan>) = match self.ask.as_ref() {
             None => {
                 let hint = match (&view, &self.ai_note) {
@@ -654,6 +724,7 @@ impl App {
                     _ if scoring => (format!("관련도 매기는 중{dots}"), p.text2, Some(plan)),
                     AskStatus::Failed(AiError::Stopped) => ("ChatGPT 질문 읽기를 멈춤 — 바로 해석한 낱말로 찾음".to_string(), p.text2, Some(plan)),
                     AskStatus::Failed(e) => (e.message(), p.danger, Some(plan)),
+                    _ if top_answer.is_some() => (top_answer.clone().unwrap_or_default(), p.text, Some(plan)),
                     AskStatus::Local => (if rated { "바로 해석해 관련도 순으로" } else { "바로 해석해 찾음" }.to_string(), p.text2, Some(plan)),
                     AskStatus::Done => {
                         let note = if plan.note.is_empty() { "AI가 바꾼 조건으로 찾음".to_string() } else { plan.note.clone() };
@@ -920,6 +991,7 @@ impl App {
                         run.jg_rx = None;
                         run.judge = Judge::Idle;
                         run.rel_ai.clear();
+                        run.ai_answers.clear();
                         run.scored_ptr = 0;
                     }
                     self.rel_view = None;
@@ -971,6 +1043,7 @@ impl App {
                                 run.status = AskStatus::Local;
                                 run.ai = None;
                                 run.rel_ai.clear();
+                                run.ai_answers.clear();
                                 run.judge = Judge::Idle;
                             }
                         }

@@ -443,21 +443,141 @@ fn docx(path: &Path) -> Result<String, String> {
 
 fn xlsx(path: &Path) -> Result<String, String> {
     let mut z = open_zip(path)?;
-    let mut out = String::new();
+    let mut shared: Vec<String> = Vec::new();
     if let Ok(f) = z.by_name("xl/sharedStrings.xml") {
-        xml_text(BufReader::new(f), &[b"t"], &[b"si"], &mut out, MAX_CHARS * 3);
+        shared = shared_strings(BufReader::new(f), MAX_CHARS * 3);
     }
-    // 시트 안에 바로 적힌 글자(inlineStr)
-    let sheets = numbered_members(&z, "xl/worksheets/sheet");
-    for s in sheets {
+    // 시트를 줄(행) 차례대로 — 글자·숫자 칸 모두 (연락처 표에서 이름 뒤에 그 사람 번호가 오게)
+    let mut out = String::new();
+    for s in numbered_members(&z, "xl/worksheets/sheet") {
         if out.len() > MAX_CHARS * 3 {
             break;
         }
         if let Ok(f) = z.by_name(&s) {
-            xml_text(BufReader::new(f), &[b"is"], &[b"row"], &mut out, MAX_CHARS * 3);
+            sheet_rows(BufReader::new(f), &shared, &mut out, MAX_CHARS * 3);
+            out.push('\n');
         }
     }
+    if out.trim().is_empty() {
+        out = shared.join("\n");
+    }
     Ok(out)
+}
+
+/// 공유 문자열 표 (칸 번호 → 글자). 일본어 읽기 표시(rPh)는 뺌
+fn shared_strings<R: BufRead>(r: R, max_bytes: usize) -> Vec<String> {
+    use quick_xml::events::Event;
+    let mut rd = quick_xml::Reader::from_reader(r);
+    let mut buf = Vec::with_capacity(4096);
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let (mut in_t, mut in_ph) = (false, false);
+    let mut total = 0usize;
+    while let Ok(ev) = rd.read_event_into(&mut buf) {
+        match ev {
+            Event::Start(e) => match e.local_name().as_ref().as_bytes() {
+                b"si" => cur.clear(),
+                b"t" => in_t = true,
+                b"rPh" => in_ph = true,
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref().as_bytes() {
+                b"si" => {
+                    total += cur.len();
+                    out.push(std::mem::take(&mut cur));
+                    if total > max_bytes {
+                        break;
+                    }
+                }
+                b"t" => in_t = false,
+                b"rPh" => in_ph = false,
+                _ => {}
+            },
+            Event::Empty(e) if e.local_name().as_ref().as_bytes() == b"si" => out.push(String::new()),
+            Event::Text(t) if in_t && !in_ph => cur.push_str(&t),
+            Event::CData(t) if in_t && !in_ph => cur.push_str(&t),
+            Event::GeneralRef(r) if in_t && !in_ph => {
+                if let Ok(Some(c)) = r.resolve_char_ref() {
+                    cur.push(c);
+                } else if let Some(c) = entity(&r) {
+                    cur.push(c);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+/// 시트 한 장 → 줄마다 칸 글자를 띄어 이음 (공유 문자열·바로 쓴 글자·수식 글자·숫자)
+fn sheet_rows<R: BufRead>(r: R, shared: &[String], out: &mut String, max_bytes: usize) {
+    use quick_xml::events::Event;
+    let mut rd = quick_xml::Reader::from_reader(r);
+    let mut buf = Vec::with_capacity(8192);
+    let mut row: Vec<String> = Vec::new();
+    let mut ty: Vec<u8> = Vec::new();
+    let mut val = String::new();
+    let (mut in_v, mut in_is_t) = (false, false);
+    loop {
+        if out.len() > max_bytes {
+            break;
+        }
+        let ev = match rd.read_event_into(&mut buf) {
+            Ok(e) => e,
+            Err(_) => break,
+        };
+        match ev {
+            Event::Start(e) => match e.local_name().as_ref().as_bytes() {
+                b"c" => {
+                    ty = e.try_get_attribute("t").ok().flatten().map(|a| a.value.as_bytes().to_vec()).unwrap_or_default();
+                    val.clear();
+                }
+                b"v" => in_v = true,
+                b"t" => in_is_t = true,
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref().as_bytes() {
+                b"v" => in_v = false,
+                b"t" => in_is_t = false,
+                b"c" => {
+                    let v = val.trim();
+                    let cell = match ty.as_slice() {
+                        b"s" => v.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
+                        b"b" | b"e" => String::new(),
+                        _ => v.to_string(),
+                    };
+                    if !cell.trim().is_empty() {
+                        row.push(cell);
+                    }
+                    val.clear();
+                }
+                b"row" if !row.is_empty() => {
+                    out.push_str(&row.join(" "));
+                    out.push('\n');
+                    row.clear();
+                }
+                _ => {}
+            },
+            Event::Text(t) if in_v || in_is_t => val.push_str(&t),
+            Event::CData(t) if in_v || in_is_t => val.push_str(&t),
+            Event::GeneralRef(r) if in_v || in_is_t => {
+                if let Ok(Some(c)) = r.resolve_char_ref() {
+                    val.push(c);
+                } else if let Some(c) = entity(&r) {
+                    val.push(c);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if !row.is_empty() {
+        out.push_str(&row.join(" "));
+        out.push('\n');
+    }
 }
 
 fn pptx(path: &Path) -> Result<String, String> {
@@ -517,5 +637,21 @@ mod tests {
         let mut out = String::new();
         xml_text(x, &[b"t"], &[b"p"], &mut out, 1000);
         assert_eq!(collapse_ws(&out, 100), "Seed Lab & 한글");
+    }
+
+    #[test]
+    fn xlsx_rows() {
+        // 공유 문자열(입력한 차례)과 시트 칸(행 차례)이 다름 — 행 차례로, 숫자 칸도
+        let ss = r#"<sst><si><t>성명</t></si><si><t>휴대폰</t></si><si><r><t>이창</t></r><r><t>용</t></r><rPh><t>イ</t></rPh></si><si><t>010-1234-5678</t></si><si><t>김선미</t></si><si><t>R&amp;D</t></si></sst>"#;
+        let shared = shared_strings(ss.as_bytes(), 1 << 20);
+        assert_eq!(shared, vec!["성명", "휴대폰", "이창용", "010-1234-5678", "김선미", "R&D"]);
+        let sheet = r#"<worksheet><sheetData>
+            <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1"><v>2026</v></c></row>
+            <row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2"><v>1011112222</v></c><c r="C2" t="b"><v>1</v></c></row>
+            <row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3" t="s"><v>3</v></c><c r="C3" t="inlineStr"><is><t>차장</t></is></c><c r="D3" t="str"><f>A1</f><v>계산</v></c><c r="E3" t="s"><v>5</v></c></row>
+        </sheetData></worksheet>"#;
+        let mut out = String::new();
+        sheet_rows(sheet.as_bytes(), &shared, &mut out, 1 << 20);
+        assert_eq!(out, "성명 휴대폰 2026\n김선미 1011112222\n이창용 010-1234-5678 차장 계산 R&D\n");
     }
 }

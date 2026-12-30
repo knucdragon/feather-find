@@ -5,6 +5,7 @@
 //! - 계획은 '낱말 묶음마다 하나씩 검색해 합치기' — 묶음 안 낱말은 모두(그리고), 묶음끼리는 하나라도(또는)
 //! - 개념(같은 뜻 표기 여러 개 + 중요도)은 찾은 파일마다 관련도(%)를 매길 때 씀
 
+use super::answer::{self, Want};
 use super::spell;
 use crate::cond;
 use crate::query::Kind;
@@ -31,6 +32,8 @@ pub struct Plan {
     pub size: String,
     /// 무엇을 찾는지 한 줄
     pub note: String,
+    /// 문서 속 정보를 물음 (휴대폰 번호·이메일 …) — 비면 문서 찾기
+    pub wants: Vec<Want>,
     /// AI가 만든 계획인지 (아니면 바로 해석)
     pub from_ai: bool,
 }
@@ -122,9 +125,64 @@ impl Plan {
         out
     }
 
+    /// 정보를 찾을 대상 (사람·회사 이름) — 중요도 3 개념의 표기들과 그 다른 표기
+    pub fn subjects(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let top = self.concepts.iter().map(|c| c.w).max().unwrap_or(0);
+        for c in self.concepts.iter().filter(|c| c.w == top) {
+            for w in &c.words {
+                let mut push = |x: String| {
+                    if !x.is_empty() && !out.contains(&x) {
+                        out.push(x);
+                    }
+                };
+                push(w.clone());
+                if spell::is_name_like(w) {
+                    for v in spell::variants(w) {
+                        push(v);
+                    }
+                }
+            }
+        }
+        out.truncate(24);
+        out
+    }
+
+    /// 답 찾기에 쓸 낱말 묶음 — 개념마다 표기들(이름은 다른 표기까지)과 중요도
+    pub fn answer_terms(&self) -> Vec<answer::Term> {
+        self.concepts
+            .iter()
+            .map(|c| {
+                let mut forms: Vec<String> = Vec::new();
+                for w in &c.words {
+                    let mut push = |x: String| {
+                        if !x.trim().is_empty() && !forms.contains(&x) {
+                            forms.push(x);
+                        }
+                    };
+                    push(w.clone());
+                    // 띄어 쓴 표기는 붙인 것도 ('2호 조합' ↔ '2호조합')
+                    if w.contains(' ') {
+                        push(w.replace(' ', ""));
+                    }
+                    if spell::is_name_like(w) {
+                        for v in spell::variants(w) {
+                            push(v);
+                        }
+                    }
+                }
+                forms.truncate(16);
+                (forms, c.w.clamp(1, 3) as f32)
+            })
+            .collect()
+    }
+
     /// 화면에 보일 조건들 (이름, 값)
     pub fn cond_labels(&self, now: u64) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
+        if !self.wants.is_empty() {
+            out.push(("찾는 정보", self.wants.iter().map(|w| w.label()).collect::<Vec<_>>().join("·")));
+        }
         if !self.date.is_empty() {
             if let Some((a, b)) = cond::parse_date_cond(&self.date, now) {
                 out.push(("날짜", cond::date_label(a, b)));
@@ -169,6 +227,35 @@ const STOP: &[&str] = &[
     "내용", "건", "등", "같은", "비슷한",
 ];
 
+/// 일 낱말 뒤에 붙어도 뜻을 더하지 않는 말
+const PROCESS_SUFFIX: &[&str] = &["처리", "진행", "관련", "건"];
+/// 일 낱말 뒤 말끝 (긴 것부터)
+const VERB_ENDINGS: &[&str] = &["하였던", "했었던", "되었던", "했던", "됐던", "하던", "되던", "했던", "한", "된"];
+
+/// 직함 — 정보 찾기에서 이름과 따로 셈
+const TITLES: &[&str] = &[
+    "팀장", "차장", "부장", "과장", "대리", "사원", "주임", "대표", "대표이사", "이사", "상무", "전무", "본부장", "센터장", "단장", "실장",
+    "원장", "교수", "교수님", "박사", "선생님", "선생", "직원", "담당자", "담당", "매니저", "연구원", "책임", "선임",
+];
+
+/// 이름 뒤 '님'·'씨'·'의'를 뗌 (이창용님 → 이창용, 이창용의 → 이창용)
+fn strip_honorific(w: &str) -> String {
+    let mut cur = w.to_string();
+    // '이창용님의'처럼 겹쳐 붙은 것도 (두 번까지)
+    for _ in 0..2 {
+        let next = ["의", "님", "씨"].iter().find_map(|suf| {
+            let r = cur.strip_suffix(suf)?;
+            let n = r.chars().count();
+            ((2..=4).contains(&n) && r.chars().all(|c| ('가'..='힣').contains(&c))).then(|| r.to_string())
+        });
+        match next {
+            Some(r) => cur = r,
+            None => break,
+        }
+    }
+    cur
+}
+
 /// 낱말 끝에서 떼는 조사 (긴 것부터)
 const PARTICLES: &[&str] = &[
     "이랑", "에서", "에게", "한테", "으로", "하고", "까지", "부터", "보다", "처럼", "에는", "에도", "이나", "을", "를", "은",
@@ -205,6 +292,10 @@ pub fn local(question: &str, now: u64) -> Plan {
     let mut d = DateBits::default();
     let mut words: Vec<String> = Vec::new();
     let mut exts: Vec<&str> = Vec::new();
+    let mut wants: Vec<(Want, String)> = Vec::new();
+    let mut soft: Vec<String> = Vec::new();
+    // 정보 낱말까지 넣은 질문 차례 (정보 찾기가 아니면 이것으로 찾음)
+    let mut all_words: Vec<String> = Vec::new();
     let clean: String = question.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == ' ' { c } else { ' ' }).collect();
     let toks: Vec<&str> = clean.split_whitespace().collect();
     let mut i = 0;
@@ -324,12 +415,85 @@ pub fn local(question: &str, now: u64) -> Plan {
         if STOP.contains(&w) || STOP.contains(&low.as_str()) || w.chars().count() < 2 && !w.chars().all(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
+        // '겸직처리'·'계약진행'·'투자관련'처럼 일 낱말에 붙은 '처리·진행·관련·건'은 뗌 (문서에는 '겸직 심의'처럼 씀)
+        let cut = PROCESS_SUFFIX.iter().find_map(|suf| w.strip_suffix(suf).filter(|r| r.chars().count() >= 2));
+        let w = cut.unwrap_or(w);
+        // '이전한'·'체결했던'·'선정된'처럼 일 낱말에 붙은 말끝은 뗌
+        let cut = VERB_ENDINGS
+            .iter()
+            .find_map(|suf| w.strip_suffix(suf).filter(|r| r.chars().count() >= 2 && r.chars().all(|c| ('가'..='힣').contains(&c))));
+        let w = cut.unwrap_or(w);
+        if STOP.contains(&w) {
+            continue;
+        }
+        // 찾는 정보(핸드폰·전화번호·이메일 …)는 검색 낱말이 아니라 뽑을 것 — 문서에는 그 말이 없을 수 있음
+        // '이메일 주소'의 '주소'
+        if w == "주소" && wants.iter().any(|(x, _)| *x == Want::Email) {
+            continue;
+        }
+        if let Some((wt, role)) = answer::intent_of(w) {
+            wants.push((wt, w.to_string()));
+            // '사업비·결성일·지분율'처럼 문서에도 적힐 말은 관련도·구절 찾기 개념으로
+            if role == answer::Role::Soft && !soft.iter().any(|x| x == w) {
+                soft.push(w.to_string());
+            }
+            if !all_words.iter().any(|x| x == w) {
+                all_words.push(w.to_string());
+            }
+            continue;
+        }
+
         if !words.iter().any(|x| x == w) {
             words.push(w.to_string());
+        }
+        if !all_words.iter().any(|x| x == w) {
+            all_words.push(w.to_string());
+        }
+    }
+    // '전화번호 목록'·'연락처 명단'은 정보가 아니라 문서를 찾는 것
+    const LIST_NOUNS: &[&str] = &["목록", "명단", "리스트", "주소록", "연락망", "비상연락망", "양식", "서식", "현황", "명부", "list"];
+    let list_doc = words.iter().any(|w| LIST_NOUNS.contains(&w.as_str()));
+    if !wants.is_empty() {
+        if list_doc || (words.is_empty() && soft.is_empty()) {
+            // 누구 것인지 없으면 ('전화번호 목록') 그냥 낱말로 찾음 — 질문 차례대로
+            words = all_words;
+        } else {
+            plan.wants = answer::tidy(wants.iter().map(|(x, _)| *x).collect());
         }
     }
     plan.exts = exts.iter().map(|s| s.to_string()).collect();
     plan.date = date_text(&d, ty, tm, now);
+    if !plan.wants.is_empty() {
+        // 정보 찾기: 사람·회사 이름은 꼭(중요도 3), 직함은 있으면 좋은 말(1, 따로 찾지 않음)
+        let mut names: Vec<String> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        for w in &words {
+            let w = strip_honorific(w);
+            let to = if TITLES.contains(&w.as_str()) { &mut titles } else { &mut names };
+            if !to.contains(&w) {
+                to.push(w);
+            }
+        }
+        if names.is_empty() {
+            std::mem::swap(&mut names, &mut titles);
+        }
+        // 이름도 직함도 없으면 ('사업비 얼마') 정보 낱말로 찾음
+        let soft_only = names.is_empty();
+        if soft_only {
+            names = soft.clone();
+        }
+        names.truncate(3);
+        plan.queries.push(names.join(" "));
+        if names.len() > 1 {
+            plan.queries.extend(names.iter().cloned());
+        }
+        plan.concepts = names.iter().map(|w| Concept { words: vec![w.clone()], w: 3 }).collect();
+        if !soft_only {
+            plan.concepts.extend(soft.iter().take(2).map(|w| Concept { words: vec![w.clone()], w: 2 }));
+        }
+        plan.concepts.extend(titles.iter().take(2).map(|w| Concept { words: vec![w.clone()], w: 1 }));
+        return plan;
+    }
     if !words.is_empty() {
         // 바로 해석: 낱말을 모두(그리고) 한 묶음 + 낱말 하나씩 (자연어 검색은 관련도로 줄 세움) — 앞의 넷만
         words.truncate(4);
@@ -392,11 +556,12 @@ pub fn instructions(now: u64) -> String {
 오늘은 {y}년 {m}월 {dd}일 {wd}요일이다.
 
 JSON 모양:
-{{"concepts":[{{"words":["같은 뜻 표기", ...],"w":중요도}}, ...], "queries":["낱말 묶음", ...], "ext":["확장자", ...], "kind":"", "date":"", "size":"", "note":""}}
+{{"concepts":[{{"words":["같은 뜻 표기", ...],"w":중요도}}, ...], "queries":["낱말 묶음", ...], "want":[], "ext":["확장자", ...], "kind":"", "date":"", "size":"", "note":""}}
 
 규칙:
 - concepts: 질문 속 핵심 개념 2~5개. 개념마다 문서에 실제로 적혀 있을 표기(비슷한 말·줄임말·영문/한글 표기·공문에서 쓰는 말)를 1~6개 넣는다. 회사·기관 이름은 사용자가 쓴 표기가 틀렸을 수도 있으므로 영문 약자와 한글 읽기(YU↔와이유), 외래어 표기 차이(네트웍스↔네트워크↔네트웍), 법인 표기((주)·주식회사 없이)를 모두 넣는다. w는 중요도 1~3 (3=기관·회사·사람·사업 이름처럼 꼭 들어 있어야 할 말, 2=찾는 일·주제, 1=있으면 좋은 말). 찾은 문서의 관련도를 매길 때 쓴다.
 - queries: 파일 이름이나 문서 본문에서 찾을 낱말 묶음 3~8개. 한 묶음 안 낱말은 모두 들어 있어야 찾히므로 묶음마다 1~3낱말로 짧게 쓴다. 묶음끼리는 '또는'이다. 핵심 개념 둘을 짝지은 묶음을 먼저 쓰고, 기관·회사·사업 이름처럼 드문 말은 그 말 하나로 된 묶음도 넣는다. 흔한 말(대표, 보고, 계획 등) 하나만으로 된 묶음은 넣지 않는다. 조사, '파일·문서·자료·찾아줘·진행했던' 같은 말, 날짜·종류·확장자를 뜻하는 말은 넣지 않는다. 낱말이 없으면 [].
+- want: 문서가 아니라 문서 속 정보를 묻는 질문이면 그 종류 — mobile(휴대폰 번호), phone(전화번호·연락처), email, fax, bizno(사업자등록번호), money(금액·얼마), date(날짜·기간·언제), percent(비율·지분율), address(주소·소재지), person(누구·이름) 가운데 해당하는 것. 이때 누구·무엇의 정보인지(사람·회사·사업·계약 이름)를 w 3 개념과 queries로 쓰고, '얼마·언제·누구·번호·핸드폰·이메일' 같은 말은 concepts·queries에 넣지 않는다. '사업비·기술료·결성일·지분율'처럼 문서에도 적혀 있을 말은 w 2 개념으로만 넣고 queries에는 넣지 않는다. 문서를 찾는 질문이면 [].
 - ext: 확장자(점 없이 소문자). 한글=hwp,hwpx / 엑셀=xlsx,xls / 파워포인트·발표자료=pptx,ppt / 워드=docx,doc / PDF=pdf. 문서 형식을 말하지 않았으면 [].
 - kind: 확장자 대신 종류만 말했을 때 doc, image, video, audio, archive, folder 가운데 하나. 공문·보고서·보고자료·기안·계획서·회의록처럼 문서를 말하면 "doc". 아니면 "".
 - date: 파일을 고친 때. YYYY.M.D~YYYY.M.D, YYYY.M~YYYY.M, YYYY.M, YYYY 가운데 하나로 쓴다. 봄=3~5월, 여름=6~8월, 가을=9~11월, 겨울=12~다음 해 2월. 해를 말하지 않으면 오늘을 기준으로 가장 가까운 지난 때로 본다. 언급이 없으면 "".
@@ -404,10 +569,16 @@ JSON 모양:
 - note: 무엇을 찾는지 한국어로 20자 안팎.
 
 예) 질문: 작년 가을에 만든 투자심의 발표자료
-{{"concepts":[{{"words":["투자심의","투자 심의위원회","투심"],"w":3}}],"queries":["투자심의","투자 심의위원회","투심"],"ext":["pptx","ppt","pdf"],"kind":"","date":"{py}.9~{py}.11","size":"","note":"{py}년 가을 투자심의 발표자료"}}
+{{"concepts":[{{"words":["투자심의","투자 심의위원회","투심"],"w":3}}],"queries":["투자심의","투자 심의위원회","투심"],"want":[],"ext":["pptx","ppt","pdf"],"kind":"","date":"{py}.9~{py}.11","size":"","note":"{py}년 가을 투자심의 발표자료"}}
+
+예) 질문: 김민수 팀장 핸드폰 번호 알려줘
+{{"concepts":[{{"words":["김민수"],"w":3}}],"queries":["김민수"],"want":["mobile"],"ext":[],"kind":"","date":"","size":"","note":"김민수 휴대폰 번호"}}
+
+예) 질문: 고결 기술이전 계약 기술료 얼마였지
+{{"concepts":[{{"words":["고결","고결 주식회사"],"w":3}},{{"words":["기술료","실시료"],"w":2}},{{"words":["기술이전","기술 이전"],"w":1}}],"queries":["고결 기술이전","고결"],"want":["money"],"ext":[],"kind":"","date":"","size":"","note":"고결 기술이전 기술료"}}
 
 예) 질문: 한빛테크 대표 겸직 승인 받았던 공문
-{{"concepts":[{{"words":["한빛테크","한빛 테크","Hanbit Tech"],"w":3}},{{"words":["겸직","겸업","겸임"],"w":3}},{{"words":["대표이사","대표자"],"w":2}},{{"words":["승인","허가","허락"],"w":1}}],"queries":["한빛테크 겸직","Hanbit Tech 겸직","겸직 대표이사","한빛테크 대표이사","한빛테크","Hanbit Tech"],"ext":[],"kind":"doc","date":"","size":"","note":"한빛테크 대표 겸직 승인 공문"}}"#,
+{{"concepts":[{{"words":["한빛테크","한빛 테크","Hanbit Tech"],"w":3}},{{"words":["겸직","겸업","겸임"],"w":3}},{{"words":["대표이사","대표자"],"w":2}},{{"words":["승인","허가","허락"],"w":1}}],"queries":["한빛테크 겸직","Hanbit Tech 겸직","겸직 대표이사","한빛테크 대표이사","한빛테크","Hanbit Tech"],"want":[],"ext":[],"kind":"doc","date":"","size":"","note":"한빛테크 대표 겸직 승인 공문"}}"#,
         py = y - 1
     )
 }
@@ -469,6 +640,22 @@ pub fn from_ai(text: &str, now: u64) -> Option<Plan> {
         p.size = size;
     }
     p.note = v["note"].as_str().unwrap_or("").chars().take(60).collect();
+    let wants: Vec<Want> = v["want"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter_map(Want::from_key).collect();
+    p.wants = answer::tidy(wants);
+    if !p.wants.is_empty() {
+        // 정보를 뜻하는 말이 낱말 묶음에 섞여 오면 뺌 (문서에는 없을 수 있음)
+        let mut qs: Vec<String> = Vec::new();
+        for q in &p.queries {
+            let s: Vec<&str> = q.split_whitespace().filter(|w| answer::intent_of(w).is_none()).collect();
+            let s = s.join(" ");
+            if !s.is_empty() && !qs.contains(&s) {
+                qs.push(s);
+            }
+        }
+        p.queries = qs;
+        // 묻는 말·문서에 없을 말로만 된 개념은 뺌 (사업비·결성일 같은 말은 둠)
+        p.concepts.retain(|c| !c.words.iter().all(|w| answer::intent_of(w).is_some_and(|x| x.1 == answer::Role::Drop)));
+    }
     if p.queries.is_empty() && !p.has_cond() {
         return None;
     }
@@ -580,5 +767,73 @@ mod tests {
         assert!(v.contains(&"와이유네트워크 kind:doc".to_string()), "{v:?}");
         assert!(v.contains(&"~yu네트웍스 kind:doc".to_string()) && v.contains(&"~와이유네트웍스 kind:doc".to_string()), "{v:?}");
         assert!(p.spell_extra().len() <= 10 && p.fuzzy_words().len() <= 4);
+    }
+
+    #[test]
+    fn info_questions() {
+        let n = now();
+        // 찾는 정보는 검색 낱말이 아님 — 이름만 찾고 번호는 본문에서 뽑음
+        let p = local("이창용 핸드폰 전화번호 찾아줘", n);
+        assert_eq!(p.wants, vec![Want::Mobile]);
+        assert_eq!(p.queries, vec!["이창용"]);
+        assert_eq!(p.concepts, vec![Concept { words: vec!["이창용".into()], w: 3 }]);
+        assert_eq!(p.subjects()[0], "이창용");
+        assert_eq!(p.cond_labels(n)[0], ("찾는 정보", "휴대폰 번호".to_string()));
+        // 직함·'님'·조사
+        let p = local("김선미 과장님 이메일 주소 알려줘", n);
+        assert_eq!(p.wants, vec![Want::Email]);
+        assert_eq!(p.queries, vec!["김선미"]);
+        assert_eq!(p.concepts.len(), 2);
+        assert_eq!(p.concepts[1], Concept { words: vec!["과장".into()], w: 1 });
+        let p = local("이창용님의 연락처", n);
+        assert_eq!(p.wants, vec![Want::Phone]);
+        assert_eq!(p.queries, vec!["이창용"]);
+        // 회사 이름 + 사업자등록번호: 다른 표기도 대상
+        let p = local("와이유네트웍스 사업자등록번호", n);
+        assert_eq!(p.wants, vec![Want::BizNo]);
+        assert!(p.subjects().iter().any(|s| s.eq_ignore_ascii_case("yu네트웍스")), "{:?}", p.subjects());
+        // 누구 것인지 없으면 보통 찾기
+        let p = local("전화번호 목록", n);
+        assert!(p.wants.is_empty());
+        assert_eq!(p.queries[0], "전화번호 목록");
+        // 금액·날짜·비율·사람: 묻는 말은 빼고, 문서에 적힐 말은 개념으로만
+        let p = local("고결 기술료 얼마였지", n);
+        assert_eq!(p.wants, vec![Want::Money]);
+        assert_eq!(p.queries, vec!["고결"]);
+        assert_eq!(p.concepts, vec![Concept { words: vec!["고결".into()], w: 3 }, Concept { words: vec!["기술료".into()], w: 2 }]);
+        let p = local("2호 조합 결성일 언제야", n);
+        assert_eq!(p.wants, vec![Want::Date]);
+        assert_eq!(p.queries[0], "2호 조합");
+        let p = local("솔트에버 대표 누구야", n);
+        assert_eq!(p.wants, vec![Want::Person]);
+        assert_eq!(p.queries, vec!["솔트에버"]);
+        assert!(p.concepts.contains(&Concept { words: vec!["대표".into()], w: 1 }));
+        let p = local("사업비 얼마", n);
+        assert_eq!((p.wants.clone(), p.queries.clone()), (vec![Want::Money], vec!["사업비".to_string()]));
+        let t = local("2호 조합 결성일 언제야", n).answer_terms();
+        assert_eq!((t[0].0[0].as_str(), t[0].1, t[1].0[0].as_str(), t[2].0[0].as_str(), t[2].1), ("2호", 3.0, "조합", "결성일", 2.0));
+        // 띄어 쓴 개념 표기는 붙인 것도
+        let p = Plan { concepts: vec![Concept { words: vec!["2호 조합".into()], w: 3 }], ..Default::default() };
+        assert_eq!(p.answer_terms()[0].0, vec!["2호 조합", "2호조합"]);
+        // '겸직처리' → '겸직' (처리·진행·관련·건은 뗌, 두 글자 낱말은 그대로)
+        let p = local("yu네트웍스 대표이사 교내 겸직처리 진행했던 문서 찾아줘", n);
+        assert_eq!(p.queries[0], "yu네트웍스 대표이사 교내 겸직");
+        assert_eq!(local("처리 결과 보고", n).queries[0], "처리 결과 보고");
+        // 말끝 떼기: 이전한 → 이전, 체결했던 → 체결 (짧은 말은 그대로)
+        assert_eq!(local("고결 이전한 특허", n).queries[0], "고결 이전 특허");
+        assert_eq!(local("체결했던 협약", n).queries[0], "체결 협약");
+        assert_eq!(local("권한 신청", n).queries[0], "권한 신청");
+        // '팩스 번호' = 팩스
+        assert_eq!(local("yu네트웍스 팩스 번호", n).wants, vec![Want::Fax]);
+        // 문서 찾기는 그대로 ('투자심의'의 '의'를 떼지 않음)
+        let p = local("투자심의 발표자료", n);
+        assert!(p.wants.is_empty());
+        assert_eq!(p.queries[0], "투자심의");
+        // ChatGPT 계획: want 읽기, 낱말 묶음에 섞인 정보 낱말은 뺌
+        let p = from_ai(r#"{"concepts":[{"words":["이창용"],"w":3},{"words":["휴대폰","핸드폰"],"w":2}],"queries":["이창용 휴대폰","이창용"],"want":["mobile","phone"]}"#, n).unwrap();
+        assert_eq!(p.wants, vec![Want::Mobile]);
+        assert_eq!(p.queries, vec!["이창용"]);
+        assert_eq!(p.concepts.len(), 1);
+        assert!(instructions(n).contains("\"want\":[\"mobile\"]"));
     }
 }

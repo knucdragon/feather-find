@@ -9,7 +9,7 @@ use crate::search::{self, DirOrder, Filter, Hit, SortBy, M_CONTENT, M_NAME};
 use crate::settings::{RootCfg, Settings};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -159,9 +159,71 @@ impl PartialOrd for QItem {
     }
 }
 
+/// 속도를 잴 때 보는 최근 시간 (초)
+const RATE_WINDOW: f64 = 600.0;
+
+/// 문서 내용 색인 진행 (화면 표시용)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContentProgress {
+    /// 처리를 마친 문서 (내용 DB 전체)
+    pub done: u64,
+    /// 남은 보통 문서
+    pub left: u64,
+    /// 남은 그림·스캔 판독
+    pub ocr_left: u64,
+    pub per_min: Option<f64>,
+    pub eta_secs: Option<u64>,
+}
+
+impl ContentProgress {
+    /// 전체 = 마친 것 + 남은 것
+    pub fn total(&self) -> u64 {
+        self.done + self.left
+    }
+
+    /// 진행률 0~100 (소수 첫째 자리까지, 남은 게 있으면 100으로 반올림하지 않음)
+    pub fn percent(&self) -> f64 {
+        let t = self.total();
+        if t == 0 {
+            return 100.0;
+        }
+        let p = self.done as f64 * 100.0 / t as f64;
+        if self.left > 0 { (p * 10.0).floor() / 10.0 } else { 100.0 }
+    }
+}
+
+fn now_f64() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// 최근 처리 시각들로 초당 처리 수 — 최근 10분 안 5개 이상, 10초 넘게 잰 때만
+/// (마지막 처리가 오래전이면 지금까지 시간을 넣어 느려진 만큼 반영)
+fn rate_of(t: &VecDeque<f64>, now: f64) -> Option<f64> {
+    let first = t.iter().copied().find(|x| now - x <= RATE_WINDOW)?;
+    let n = t.iter().filter(|x| now - **x <= RATE_WINDOW).count();
+    let span = now - first;
+    if n < 5 || span < 10.0 {
+        return None;
+    }
+    Some(n as f64 / span)
+}
+
 #[derive(Default)]
 pub struct ContentStats {
+    /// 찾을 수 있는 문서 (글자를 읽어 둔 것)
     pub docs: AtomicU64,
+    /// 내용 DB의 전체 문서 (읽음·글자 없음·못 읽음·건너뜀 모두 — 처리를 마친 것)
+    pub rows: AtomicU64,
+    pub empty: AtomicU64,
+    pub failed_db: AtomicU64,
+    pub skipped: AtomicU64,
+    /// 개수를 마지막으로 센 때 (ms) — 문서마다 세지 않고 1.5초에 한 번까지
+    counted_at: AtomicU64,
+    /// 내용 DB에 새로 더한 문서 수(누적)와 마지막으로 셀 때의 값 — 세는 사이에도 '마친 문서'가 맞게
+    added: AtomicU64,
+    added_at_count: AtomicU64,
+    /// 최근 보통 문서 처리 시각(초) — 속도·남은 시간 계산
+    recent: Mutex<VecDeque<f64>>,
     pub done_now: AtomicU64,
     pub failed: AtomicU64,
     pub current: Mutex<String>,
@@ -299,6 +361,9 @@ impl Engine {
             fast_msg: Mutex::new(String::new()),
         });
         eng.cstats.docs.store(docs, Ordering::Relaxed);
+        if let Some(s) = eng.store_w.lock().as_ref() {
+            eng.store_counts(s);
+        }
         for r in settings.roots.iter() {
             eng.add_slot(r.clone());
         }
@@ -922,7 +987,9 @@ impl Engine {
             *self.capture_sig.lock() = sig;
         }
         if added > 0 {
-            self.cstats.docs.store(self.store_w.lock().as_ref().map(|s| s.count_ok()).unwrap_or(0), Ordering::Relaxed);
+            if let Some(s) = self.store_w.lock().as_ref() {
+                self.store_counts(s);
+            }
             crate::platform::log(&format!("깃털 캡처 판독 결과 {added}개 가져옴"));
             self.repaint();
         }
@@ -1612,7 +1679,9 @@ impl Engine {
         if let Some(s) = self.store_w.lock().as_ref() {
             let _ = if dir { s.remove_under(path).map(|_| ()) } else { s.remove(path) };
         }
-        self.cstats.docs.store(self.store_w.lock().as_ref().map(|s| s.count_ok()).unwrap_or(0), Ordering::Relaxed);
+        if let Some(s) = self.store_w.lock().as_ref() {
+            self.store_counts(s);
+        }
     }
 
     fn drop_queue_under(&self, root: &str) {
@@ -1684,7 +1753,7 @@ impl Engine {
                     let _ = s.remove(p);
                 }
             }
-            self.cstats.docs.store(s.count_ok(), Ordering::Relaxed);
+            self.store_counts(s);
         }
         for (p, pri) in todo {
             self.enqueue(p, pri, 0);
@@ -1697,6 +1766,37 @@ impl Engine {
 
     pub fn content_pending(&self) -> usize {
         self.queue.lock().0.len()
+    }
+
+    /// 내용 DB 상태별 개수를 cstats에 담음
+    fn store_counts(&self, s: &content::Store) {
+        let c = s.status_counts();
+        let cs = &self.cstats;
+        cs.rows.store(c[0], Ordering::Relaxed);
+        cs.docs.store(c[1], Ordering::Relaxed);
+        cs.empty.store(c[2], Ordering::Relaxed);
+        cs.failed_db.store(c[3], Ordering::Relaxed);
+        cs.skipped.store(c[4], Ordering::Relaxed);
+        cs.counted_at.store((now_f64() * 1000.0) as u64, Ordering::Relaxed);
+        cs.added_at_count.store(cs.added.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// 문서 내용 색인 진행 — 처리를 마친 문서, 남은 보통 문서, 남은 판독, 분당 속도, 남은 시간(초)
+    pub fn content_progress(&self) -> ContentProgress {
+        let pend = self.content_pending() as u64;
+        let ocr = self.cstats.ocr_pending.load(Ordering::Relaxed).min(pend);
+        let left = pend - ocr;
+        let rate = rate_of(&self.cstats.recent.lock(), now_f64());
+        let cs = &self.cstats;
+        // 마지막으로 센 뒤에 새로 더한 것까지 (세는 것은 1.5초에 한 번)
+        let since = cs.added.load(Ordering::Relaxed).saturating_sub(cs.added_at_count.load(Ordering::Relaxed));
+        ContentProgress {
+            done: cs.rows.load(Ordering::Relaxed) + since,
+            left,
+            ocr_left: ocr,
+            per_min: rate.map(|r| r * 60.0),
+            eta_secs: rate.filter(|_| left > 0).map(|r| (left as f64 / r).ceil() as u64),
+        }
     }
 
     fn content_loop(self: Arc<Self>) {
@@ -1732,6 +1832,14 @@ impl Engine {
             }
             self.index_one(&item.path, item.ocr, &mut worker);
             self.cstats.current.lock().clear();
+            if !item.ocr {
+                let mut r = self.cstats.recent.lock();
+                let t = now_f64();
+                r.push_back(t);
+                while r.len() > 600 || r.front().is_some_and(|f| t - f > RATE_WINDOW) {
+                    r.pop_front();
+                }
+            }
             if self.content_pending() % 20 == 0 {
                 self.repaint();
             }
@@ -1748,10 +1856,12 @@ impl Engine {
         }
         let max = self.settings.read().content_max_mb as u64 * 1024 * 1024;
         let mut job = Job::Text;
+        let mut existed = false;
         {
             let guard = self.store_w.lock();
             let Some(s) = guard.as_ref() else { return };
             if let Some((_, size, mtime, _st, sr)) = s.lookup(path) {
+                existed = true;
                 if size == e.size && mtime == e.mtime {
                     // 그대로임: 판독 일감이고 판독을 기다리는 것만 판독
                     if !(ocr_job && matches!(sr, src::OCR_WAIT | src::OCR_NOENGINE)) {
@@ -1761,7 +1871,9 @@ impl Engine {
                 }
             }
             if e.size > max {
-                let _ = s.put(path, e.size, e.mtime, content::ST_SKIPPED, "", "너무 큼", src::DOC);
+                if s.put(path, e.size, e.mtime, content::ST_SKIPPED, "", "너무 큼", src::DOC).is_ok() && !existed {
+                    self.cstats.added.fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             }
             // 폴더를 옮기거나 이름을 바꾼 경우: 다시 뽑지 않고 경로만 바꿈
@@ -1841,7 +1953,14 @@ impl Engine {
             }
         }
         self.cstats.done_now.fetch_add(1, Ordering::Relaxed);
-        self.cstats.docs.store(s.count_ok(), Ordering::Relaxed);
+        if !existed && job == Job::Text {
+            self.cstats.added.fetch_add(1, Ordering::Relaxed);
+        }
+        // 개수는 1.5초에 한 번까지 (작은 문서가 많을 때 문서마다 세면 읽기가 느려짐) — 대기열이 비면 바로
+        let now_ms = (now_f64() * 1000.0) as u64;
+        if now_ms.saturating_sub(self.cstats.counted_at.load(Ordering::Relaxed)) > 1500 || self.content_pending() == 0 {
+            self.store_counts(s);
+        }
         drop(guard);
         if want_ocr && self.ocr_wanted() {
             let no_engine = self.cstats.ocr_lang.lock().as_ref().map(|l| l.is_empty()).unwrap_or(false);
@@ -2398,6 +2517,31 @@ mod tests {
         assert_eq!(parent_of("/home/x").as_deref(), Some("/home"));
         assert_eq!(parent_of("/home").as_deref(), Some("/"));
         assert!(same_path("C:\\Users\\", "c:\\users") || !cfg!(windows));
+    }
+
+    #[test]
+    fn content_rate_and_percent() {
+        let now = 10_000.0;
+        // 30초 동안 30개 → 초당 1개
+        let t: VecDeque<f64> = (0..30).map(|i| now - 30.0 + i as f64).collect();
+        let r = rate_of(&t, now).unwrap();
+        assert!((r - 1.0).abs() < 0.01, "{r}");
+        // 너무 적거나 짧으면 재지 않음
+        let few: VecDeque<f64> = (0..4).map(|i| now - 40.0 + i as f64).collect();
+        assert!(rate_of(&few, now).is_none());
+        let short: VecDeque<f64> = (0..10).map(|i| now - 5.0 + i as f64 * 0.4).collect();
+        assert!(rate_of(&short, now).is_none());
+        // 10분 넘은 것은 빼고 셈
+        let mut old: VecDeque<f64> = (0..50).map(|i| now - 2000.0 + i as f64).collect();
+        old.extend((0..30).map(|i| now - 30.0 + i as f64));
+        assert!((rate_of(&old, now).unwrap() - 1.0).abs() < 0.01);
+        // 진행률: 남은 게 있으면 100%로 올리지 않음
+        let p = ContentProgress { done: 9_999, left: 1, ..Default::default() };
+        assert_eq!(p.total(), 10_000);
+        assert!(p.percent() < 100.0 && p.percent() >= 99.9);
+        let p = ContentProgress { done: 1_234, left: 766, ..Default::default() };
+        assert!((p.percent() - 61.7).abs() < 1e-9);
+        assert_eq!(ContentProgress::default().percent(), 100.0);
     }
 
     /// 엔진 전체: 첫 색인 → 검색 띠 → 숨겨 두면 반납 → 다시 열면 다시 만듦

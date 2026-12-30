@@ -5,7 +5,9 @@
 //! - 회사·기관 이름은 다른 표기(YU↔와이유, 네트웍스↔네트워크 …)도 같은 개념으로 봄 (spell.rs)
 //! - 관련도 = 중요도로 가중한 평균 × 100 (소수 첫째 자리)
 //! - 2단계(AI 판단)를 켜면 위쪽 후보는 AI 점수 65% + 이 점수 35%로 섞음
+//! - 정보 찾기(휴대폰 번호 등)는 '찾는 정보'를 중요도 3 개념처럼 더함: 이름 곁에 있으면 1.0, 문서 어딘가에 있으면 0.3(다른 사람 것일 수 있음), 없으면 0
 
+use super::answer::{self, Found, Want};
 use super::plan::Concept;
 use crate::content;
 use std::path::Path;
@@ -66,8 +68,19 @@ impl Prepared {
         self.syn.is_empty()
     }
 
-    /// 이름과 (바꾼) 본문 → 관련도 0~100
+    /// 개념 중요도 합
+    pub fn weight(&self) -> f32 {
+        self.w.iter().sum()
+    }
+
+    /// 이름과 (바꾼) 본문 → 관련도 0~100 (시험용 — 원래 글 없이)
+    #[cfg(test)]
     pub fn score(&self, name: &str, body: Option<&[u8]>) -> f32 {
+        self.score_raw(name, body, None)
+    }
+
+    /// 이름과 (바꾼) 본문 → 관련도 0~100 (짧은 한글 낱말은 원래 글 `raw` 에서 쓴 그대로)
+    pub fn score_raw(&self, name: &str, body: Option<&[u8]>, raw: Option<&str>) -> f32 {
         if self.syn.is_empty() {
             return 0.0;
         }
@@ -86,13 +99,25 @@ impl Prepared {
                 }
                 fz.iter().any(|p| p.is_match(&jamo))
             };
-            let p = if s.iter().any(|t| memchr::memmem::find(&nname, t).is_some()) {
+            // 짧은 한글 낱말(두 글자 이하)은 낱말 경계를 넘어 맞추지 않음 — 이름·본문 모두 원래 글에서
+            let lit = |t: &Vec<u8>| std::str::from_utf8(t).map(content::short_hangul).unwrap_or(false);
+            let in_name = |t: &Vec<u8>| if lit(t) { memchr::memmem::find(name.as_bytes(), t).is_some() } else { memchr::memmem::find(&nname, t).is_some() };
+            let p = if s.iter().any(in_name) {
                 1.0
             } else if fuzzy_name() {
                 0.97
             } else {
                 let cnt: usize = match body {
-                    Some(b) => s.iter().map(|t| memchr::memmem::find_iter(b, t).take(50).count()).sum(),
+                    Some(b) => s
+                        .iter()
+                        .map(|t| {
+                            let hay: &[u8] = match raw {
+                                Some(r) if lit(t) => r.as_bytes(),
+                                _ => b,
+                            };
+                            memchr::memmem::find_iter(hay, t).take(50).count()
+                        })
+                        .sum(),
                     None => 0,
                 };
                 if cnt == 0 {
@@ -114,12 +139,28 @@ pub struct Item {
     pub dir: bool,
 }
 
+/// 찾는 정보의 중요도 (개념 중요도 3과 같음)
+const ANSWER_W: f32 = 3.0;
+
+/// 정보 찾기를 섞은 관련도 — 이름 곁 1.0 · 어딘가 0.3 · 없음 0
+pub fn with_answer(base: f32, concept_w: f32, found: Option<&Found>) -> f32 {
+    let a = match found {
+        Some(f) if f.items.is_empty() => 0.0,
+        Some(f) if f.near => 1.0,
+        Some(_) => 0.3,
+        None => 0.0,
+    };
+    ((base * concept_w + a * 100.0 * ANSWER_W) / (concept_w + ANSWER_W) * 10.0).round() / 10.0
+}
+
 /// 색인해 둔 본문으로 관련도를 매김 (뒤 스레드에서) — 파일을 새로 열지 않음
-pub fn score_all(db: &Path, concepts: &[Concept], items: &[Item]) -> Vec<(String, f32)> {
+/// 정보 찾기면 문서마다 이름 곁의 번호·주소도 뽑음
+pub fn score_all(db: &Path, concepts: &[Concept], wants: &[Want], terms: &[answer::Term], items: &[Item]) -> Vec<(String, f32, Option<Found>)> {
     let prep = Prepared::new(concepts);
     if prep.is_empty() {
         return Vec::new();
     }
+    let cw = prep.weight();
     let conn = if db.exists() {
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()
     } else {
@@ -131,16 +172,20 @@ pub fn score_all(db: &Path, concepts: &[Concept], items: &[Item]) -> Vec<(String
     let mut buf: Vec<u8> = Vec::new();
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        let body = if it.dir {
-            None
-        } else {
-            conn.as_ref().and_then(|c| content::body_of(c, &it.path)).map(|(t, _)| {
-                let cut = if t.len() > BODY_MAX { floor(&t, BODY_MAX) } else { t.len() };
-                content::normalize(&t[..cut], &mut buf);
-            })
+        let raw = if it.dir { None } else { conn.as_ref().and_then(|c| content::body_of(c, &it.path)).map(|(t, _)| t) };
+        let body = raw.as_ref().map(|t| {
+            let cut = if t.len() > BODY_MAX { floor(t, BODY_MAX) } else { t.len() };
+            content::normalize(&t[..cut], &mut buf);
+            cut
+        });
+        let s = prep.score_raw(&it.name, body.map(|_| buf.as_slice()), raw.as_deref().zip(body).map(|(t, cut)| &t[..cut]));
+        // 답 찾기 — 찾는 종류의 값과 질문 낱말이 모인 구절 (종류가 없으면 구절만, 관련도는 그대로)
+        let found = match (&raw, body) {
+            (Some(t), Some(cut)) => answer::find(&t[..cut], terms, wants),
+            _ => None,
         };
-        let s = prep.score(&it.name, body.map(|_| buf.as_slice()));
-        out.push((it.path.clone(), s));
+        let sc = if wants.is_empty() { s } else { with_answer(s, cw, found.as_ref()) };
+        out.push((it.path.clone(), sc, found));
     }
     out
 }
@@ -202,6 +247,14 @@ mod tests {
         assert!(s3 > 98.0 && s3 < 100.0, "{s3}");
         let b3 = norm("주식회사 와이유네트워크 대표이사의 겸직 건");
         assert!(q.score("공문.hwp", Some(&b3)) > 80.0);
+        // 정보 찾기: 이름 곁에 번호가 있으면 높게, 어딘가에만 있으면 중간, 없으면 낮게
+        let item = vec![(Want::Mobile, "010-1234-5678".to_string())];
+        let near = Found { near: true, items: item.clone(), ..Default::default() };
+        let far = Found { near: false, items: item, ..Default::default() };
+        assert_eq!(with_answer(80.0, 3.0, Some(&Found::default())), 40.0);
+        assert_eq!(with_answer(80.0, 3.0, Some(&near)), 90.0);
+        assert_eq!(with_answer(80.0, 3.0, Some(&far)), 55.0);
+        assert_eq!(with_answer(80.0, 3.0, None), 40.0);
         // 섞기
         assert_eq!(blend(80.0, Some(90.0)), 86.5);
         assert_eq!(blend(80.0, None), 80.0);

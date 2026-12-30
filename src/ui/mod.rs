@@ -1074,13 +1074,19 @@ impl App {
         }
         let mut x = br.right() + 12.0;
         let small = theme::body(12.0);
-        let mut put = |ui: &mut Ui, s: String, c: Color32| {
+        let track = p.line;
+        let mut put = |ui: &mut Ui, s: String, c: Color32, bar: Option<(f32, Color32)>| {
+            // 진행 막대가 있으면 글 앞에 작은 막대
+            if let Some((f, fc)) = bar {
+                paint_progress(ui.painter(), Rect::from_min_size(egui::pos2(x, cy - 3.0), Vec2::new(56.0, 6.0)), f, fc, track);
+                x += 64.0;
+            }
             let g = ui.painter().layout_no_wrap(s, small.clone(), c);
             ui.painter().galley(egui::pos2(x, cy - g.size().y / 2.0), g.clone(), c);
             x += g.size().x + 14.0;
         };
         let total = self.eng.total_entries();
-        put(ui, format!("파일·폴더 {}개", fmt::num(total)), p.text3);
+        put(ui, format!("파일·폴더 {}개", fmt::num(total)), p.text3, None);
         let slots = self.eng.slots.read().clone();
         let mut busy = false;
         for s in &slots {
@@ -1088,29 +1094,47 @@ impl App {
                 SlotState::FirstScan => {
                     busy = true;
                     let n = s.prog.read().total();
-                    put(ui, format!("{} 훑는 중 {}개", short_title(s), fmt::num(n)), p.accent);
+                    put(ui, format!("{} 훑는 중 {}개", short_title(s), fmt::num(n)), p.accent, None);
                 }
-                SlotState::Verifying => put(ui, format!("{} 확인 중", short_title(s)), p.text3),
-                SlotState::Loading => put(ui, format!("{} 불러오는 중", short_title(s)), p.text3),
-                SlotState::Offline if s.cfg.read().enabled => put(ui, format!("{} 연결 안 됨", short_title(s)), p.warn),
+                SlotState::Verifying => put(ui, format!("{} 확인 중", short_title(s)), p.text3, None),
+                SlotState::Loading => put(ui, format!("{} 불러오는 중", short_title(s)), p.text3, None),
+                SlotState::Offline if s.cfg.read().enabled => put(ui, format!("{} 연결 안 됨", short_title(s)), p.warn, None),
                 _ => {}
             }
         }
         let docs = self.eng.cstats.docs.load(Ordering::Relaxed);
-        let pend = self.eng.content_pending();
         let auto = self.eng.auto_pause.load(Ordering::Relaxed);
         if self.eng.settings.read().content_index {
-            let ocr_left = self.eng.cstats.ocr_pending.load(Ordering::Relaxed) as usize;
-            if pend > 0 && auto == 1 && !self.eng.content_paused.load(Ordering::Relaxed) {
-                put(ui, format!("문서 내용 {}개 · 전체 화면이라 쉬는 중 ({}개 남음)", fmt::num(docs), fmt::num(pend as u64)), p.text3);
-            } else if pend > 0 && auto == 2 && pend <= ocr_left && !self.eng.content_paused.load(Ordering::Relaxed) {
-                put(ui, format!("문서 내용 {}개 · 그림 글자 판독은 배터리라 쉬는 중 ({}개 남음)", fmt::num(docs), fmt::num(pend as u64)), p.text3);
-            } else if pend > 0 && !self.eng.content_paused.load(Ordering::Relaxed) {
-                put(ui, format!("문서 내용 {}개 · 읽는 중 {}개 남음", fmt::num(docs), fmt::num(pend as u64)), p.text3);
-            } else if pend > 0 {
-                put(ui, format!("문서 내용 {}개 · 멈춤 ({}개 남음)", fmt::num(docs), fmt::num(pend as u64)), p.warn);
+            let pr = self.eng.content_progress();
+            let paused = self.eng.content_paused.load(Ordering::Relaxed);
+            if pr.left > 0 {
+                // 문서 색인 진행: 작은 막대 + 진행률 · 마친/전체 · 남은 시간
+                let pct = pr.percent();
+                let tail = if paused {
+                    "멈춤".to_string()
+                } else if auto == 1 {
+                    "전체 화면이라 쉬는 중".to_string()
+                } else if let Some(e) = pr.eta_secs {
+                    format!("{} 남음", fmt::eta(e))
+                } else {
+                    "남은 시간 재는 중".to_string()
+                };
+                let txt = format!("문서 색인 {pct:.1}% · {} / {}개 · {tail}", fmt::num(pr.done), fmt::num(pr.total()));
+                let fc = if paused { p.warn } else { p.accent };
+                put(ui, txt, if paused { p.warn } else { p.text2 }, Some(((pct / 100.0) as f32, fc)));
+            } else if pr.ocr_left > 0 {
+                let why = if paused {
+                    " · 멈춤"
+                } else if auto == 1 {
+                    " · 전체 화면이라 쉬는 중"
+                } else if auto == 2 {
+                    " · 배터리라 쉬는 중"
+                } else {
+                    ""
+                };
+                put(ui, format!("문서 내용 {}개 · 그림 글자 판독 {}개 남음{why}", fmt::num(docs), fmt::num(pr.ocr_left)), if paused { p.warn } else { p.text3 }, None);
             } else {
-                put(ui, format!("문서 내용 {}개", fmt::num(docs)), p.text3);
+                put(ui, format!("문서 내용 {}개", fmt::num(docs)), p.text3, None);
             }
         }
         let _ = busy;
@@ -1592,6 +1616,111 @@ impl App {
     }
 
     /// 오른쪽 미리 보기 창 — 고른 파일의 찾은 곳 여러 군데·그림·바로 하기
+    /// 미리 보기 위쪽 '답' 칸 — 찾는 정보의 값(복사 단추)과 근거 글, 종류가 없는 질문은 '질문에 맞는 곳' 구절. 그린 뒤 다음 y
+    fn answer_card(&mut self, ui: &mut Ui, path: &str, x0: f32, y: f32, w: f32) -> f32 {
+        let p = self.pal;
+        let Some(run) = self.ask.as_ref().filter(|_| self.ask_mode) else { return y };
+        let plan = run.plan();
+        let wants = plan.wants.clone();
+        let who = plan.subjects().into_iter().next().unwrap_or_default();
+        let scored = run.scored(path);
+        let found = run.answers.get(path).cloned();
+        let ai_ans = run.ai_answer(path);
+        let what = wants.iter().map(|w| w.label()).collect::<Vec<_>>().join("·");
+        let pad = 12.0;
+        let iw = w - pad * 2.0;
+        // 보일 값들: 이름 곁에서 뽑은 값 + 2단계 AI가 찾은 답
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if let Some(a) = ai_ans.as_ref().filter(|a| !a.is_empty()) {
+            rows.push(("AI가 찾은 답".into(), a.clone()));
+        }
+        let near_vals = found.as_ref().filter(|f| f.near && !f.items.is_empty());
+        if let Some(f) = near_vals {
+            for (wt, v) in &f.items {
+                if !rows.iter().any(|(_, x)| x == v) {
+                    rows.push((wt.label().to_string(), v.clone()));
+                }
+            }
+        }
+        let mut y = y;
+        // 값을 못 찾은 경우의 한 줄
+        if rows.is_empty() && !wants.is_empty() && scored {
+            let line = match found.as_ref().filter(|f| !f.items.is_empty()) {
+                // 이름 곁이 아니면 다른 사람·회사 것일 수 있음 — 크게 보이지 않고 한 줄로
+                Some(f) => {
+                    let vals = f.items.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("{who} 곁에는 {what}이(가) 없음 — 문서 다른 곳에 {vals} (다른 것일 수 있음)")
+                }
+                None => format!("이 문서에서 {who} {what}을(를) 찾지 못함"),
+            };
+            let mut j = LayoutJob::simple(line, theme::body(12.5), p.text3, w);
+            j.wrap.max_rows = 2;
+            let g = ui.painter().layout_job(j);
+            let gh = g.size().y;
+            ui.painter().galley(egui::pos2(x0, y), g, p.text3);
+            y += gh + 10.0;
+            if found.as_ref().is_some_and(|f| !f.items.is_empty()) {
+                return y + 2.0;
+            }
+        }
+        // 근거 글 / 질문에 맞는 곳 (낱말·값에 형광펜)
+        let ctx = found.as_ref().filter(|f| !f.context.is_empty() && (!rows.is_empty() || f.groups >= 2));
+        if rows.is_empty() && ctx.is_none() {
+            return y;
+        }
+        let cg = ctx.map(|f| {
+            let mut cj = marked_job(&f.context, &f.marks, theme::body(12.5), theme::bold(12.5), p.text2, p.text, Some(p.accent_soft), iw);
+            cj.wrap.max_rows = if rows.is_empty() { 4 } else { 3 };
+            ui.painter().layout_job(cj)
+        });
+        let ch = cg.as_ref().map(|g| g.size().y + 6.0).unwrap_or(0.0);
+        let h = pad + 18.0 + rows.len() as f32 * 30.0 + ch + pad;
+        let card = Rect::from_min_size(egui::pos2(x0, y), Vec2::new(w, h));
+        let (bg, line, head) = if rows.is_empty() {
+            (p.bg, p.line, "질문에 맞는 곳".to_string())
+        } else {
+            (p.accent_soft, p.accent, format!("{who} · 찾은 정보"))
+        };
+        ui.painter().rect_filled(card, 10, bg);
+        ui.painter().rect_stroke(card, 10, Stroke::new(1.0, line), StrokeKind::Inside);
+        let mut cy = y + pad;
+        ui.painter().text(egui::pos2(x0 + pad, cy), Align2::LEFT_TOP, head, theme::bold(12.5), p.accent);
+        cy += 18.0;
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let ly = cy + 15.0;
+            let lab = ui.painter().layout_no_wrap(label.clone(), theme::body(12.5), p.text2);
+            let lw = lab.size().x;
+            ui.painter().galley(egui::pos2(x0 + pad, ly - lab.size().y / 2.0), lab, p.text2);
+            let vx = x0 + pad + lw.max(74.0) + 8.0;
+            let vg = ui.painter().layout_no_wrap(value.clone(), theme::bold(18.0), p.text);
+            // 긴 값(주소·기간)은 글씨를 줄임
+            let vg = if vx + vg.size().x > x0 + w - pad - 54.0 {
+                let mut j = LayoutJob::simple(value.clone(), theme::bold(14.0), p.text, x0 + w - pad - 54.0 - vx);
+                j.wrap.max_rows = 1;
+                ui.painter().layout_job(j)
+            } else {
+                vg
+            };
+            ui.painter().galley(egui::pos2(vx, ly - vg.size().y / 2.0), vg, p.text);
+            // 복사
+            let br = Rect::from_min_size(egui::pos2(x0 + w - pad - 46.0, ly - 12.0), Vec2::new(46.0, 24.0));
+            let resp = ui.interact(br, ui.scope_id().with(("answer-copy", i)), Sense::click());
+            ui.painter().rect_filled(br, 6, if resp.hovered() { p.hover_strong } else { p.bg_sub });
+            ui.painter().rect_stroke(br, 6, Stroke::new(1.0, p.line), StrokeKind::Inside);
+            ui.painter().text(br.center(), Align2::CENTER_CENTER, "복사", theme::body(12.0), p.text);
+            if resp.on_hover_text("값을 복사").clicked() {
+                ui.ctx().copy_text(value.clone());
+                self.say(&format!("{label} 복사함 — {value}"));
+            }
+            cy += 30.0;
+        }
+        if let Some(g) = cg {
+            cy += 6.0;
+            ui.painter().galley(egui::pos2(x0 + pad, cy), g, p.text2);
+        }
+        y + h + 12.0
+    }
+
     fn preview_pane(&mut self, ui: &mut Ui, r: Rect, recent: bool) {
         let p = self.pal;
         ui.painter().rect_filled(r, 0, p.bg_sub);
@@ -1656,6 +1785,10 @@ impl App {
             let gh = g.size().y;
             ui.painter().galley(egui::pos2(x0, y), g, p.accent);
             y += gh + 12.0;
+        }
+        // 정보 찾기 답 (휴대폰 번호 등) — 본문에서 이름 곁의 값을 뽑아 보임
+        if !recent {
+            y = self.answer_card(ui, &row.path, x0, y, w);
         }
         // 바로 하기 단추
         let mut bx = x0;
@@ -2336,16 +2469,48 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            let docs = self.eng.cstats.docs.load(Ordering::Relaxed);
-            // 판독 일감은 아래 '그림·스캔' 줄에 따로
-            let pend = (self.eng.content_pending() as u64).saturating_sub(self.eng.cstats.ocr_pending.load(Ordering::Relaxed)) as usize;
-            let failed = self.eng.cstats.failed.load(Ordering::Relaxed);
-            let cur = self.eng.cstats.current.lock().clone();
-            ui.label(
-                egui::RichText::new(format!("읽어 둔 문서 {}개 · 남은 문서 {}개{}", fmt::num(docs), fmt::num(pend as u64), if failed > 0 { format!(" · 못 읽은 문서 {failed}개(암호·손상)") } else { String::new() }))
-                    .font(theme::body(13.0))
-                    .color(p.text2),
+            // 진행: 막대 + 마친/전체·진행률 + 속도·남은 시간 + 상태별 개수 (판독 일감은 아래 '그림·스캔' 줄에 따로)
+            let pr = self.eng.content_progress();
+            let cs = &self.eng.cstats;
+            let (docs, empty, failed, skipped) = (
+                cs.docs.load(Ordering::Relaxed),
+                cs.empty.load(Ordering::Relaxed),
+                cs.failed_db.load(Ordering::Relaxed),
+                cs.skipped.load(Ordering::Relaxed),
             );
+            let paused = self.eng.content_paused.load(Ordering::Relaxed);
+            let pct = pr.percent();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{pct:.1}%")).font(theme::bold(20.0)).color(if pr.left > 0 { p.accent } else { p.text }));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!("전체 {}개 중 {}개 마침 · 남은 문서 {}개", fmt::num(pr.total()), fmt::num(pr.done), fmt::num(pr.left)))
+                        .font(theme::body(13.0))
+                        .color(p.text2),
+                );
+            });
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(520.0), 8.0), Sense::hover());
+            paint_progress(ui.painter(), bar, (pct / 100.0) as f32, if paused { p.warn } else { p.accent }, p.line);
+            ui.add_space(2.0);
+            let speed = match (pr.left, pr.per_min, pr.eta_secs) {
+                (0, _, _) => "모두 읽었음 — 새로 생기거나 바뀐 문서는 저절로 읽음".to_string(),
+                _ if paused => "멈춤 — '다시 읽기 시작'을 누르면 이어서 읽음".to_string(),
+                (_, Some(r), Some(e)) => format!("속도 분당 {}개 · 남은 시간 {}", fmt::num(r.round() as u64), fmt::eta(e)),
+                _ => "속도 재는 중 (10초쯤 지나면 남은 시간이 나옴)".to_string(),
+            };
+            ui.label(egui::RichText::new(speed).font(theme::body(12.5)).color(p.text3));
+            let mut parts = vec![format!("찾을 수 있는 문서 {}개", fmt::num(docs))];
+            if empty > 0 {
+                parts.push(format!("글자 없음 {}개", fmt::num(empty)));
+            }
+            if failed > 0 {
+                parts.push(format!("못 읽음 {}개(암호·손상)", fmt::num(failed)));
+            }
+            if skipped > 0 {
+                parts.push(format!("너무 커서 건너뜀 {}개", fmt::num(skipped)));
+            }
+            ui.label(egui::RichText::new(parts.join(" · ")).font(theme::body(12.5)).color(p.text3));
+            let cur = self.eng.cstats.current.lock().clone();
             if !cur.is_empty() {
                 ui.label(egui::RichText::new(format!("지금 읽는 문서: {cur}")).font(theme::body(12.0)).color(p.text3));
             }
@@ -2876,6 +3041,17 @@ fn chip_button(ui: &mut Ui, p: &Pal, label: &str, on: bool) -> egui::Response {
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(15));
     ui.add(b)
+}
+
+/// 진행 막대 — 둥근 바탕 위에 채운 만큼
+fn paint_progress(painter: &egui::Painter, r: Rect, frac: f32, fill: Color32, track: Color32) {
+    let rad = (r.height() / 2.0) as u8;
+    painter.rect_filled(r, rad, track);
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let w = (r.width() * f).max(r.height());
+        painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(w, r.height())), rad, fill);
+    }
 }
 
 fn accent_button(ui: &mut Ui, p: &Pal, label: &str) -> egui::Response {

@@ -62,8 +62,14 @@ pub struct Settings {
     pub content_search: bool,
     /// 띄어 쓴 그대로 찾기 (끄면 낱말이 따로 있어도 찾음)
     pub phrase: bool,
-    /// 이보다 큰 문서는 내용 색인 안 함 (MB)
+    /// 이보다 큰 문서는 내용 색인 안 함 (MB) — `content_no_max` 가 꺼져 있을 때만
     pub content_max_mb: u32,
+    /// 크기 제한 없이 모두 읽음 (아주 큰 문서는 맨 나중에)
+    pub content_no_max: bool,
+    /// 이보다 작은 문서는 내용 색인 안 함 (KB, 0 = 끔)
+    pub content_min_kb: u32,
+    /// 프로그램 파일(코드·설정·로그)도 내용 색인
+    pub content_code: bool,
     /// 그림·스캔 PDF 글자 판독 (윈도 내장 판독 기능)
     pub ocr: bool,
     /// AI 질문으로 찾기 켜 둠 (검색창 옆 'AI 질문')
@@ -121,6 +127,9 @@ impl Default for Settings {
             content_search: true,
             phrase: true,
             content_max_mb: 100,
+            content_no_max: true,
+            content_min_kb: 0,
+            content_code: false,
             ocr: true,
             ai_mode: false,
             ai_welcomed: false,

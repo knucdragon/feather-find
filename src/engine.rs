@@ -159,6 +159,20 @@ impl PartialOrd for QItem {
     }
 }
 
+/// 이보다 큰 문서는 맨 나중에 읽음
+const BIG_DOC: u64 = 100 * 1024 * 1024;
+
+/// 설정 때문에 내용을 읽지 않는 문서인지 — 크기(크게·작게), 프로그램 파일(코드·설정·로그)
+fn rule_skips(st: &Settings, size: u64, ext: &str) -> bool {
+    if !st.content_no_max && size > st.content_max_mb as u64 * 1024 * 1024 {
+        return true;
+    }
+    if size < st.content_min_kb as u64 * 1024 {
+        return true;
+    }
+    !st.content_code && content::extract::is_code_ext(ext)
+}
+
 /// 속도를 잴 때 보는 최근 시간 (초)
 const RATE_WINDOW: f64 = 600.0;
 
@@ -1591,7 +1605,7 @@ impl Engine {
         if flags & fl::CLOUD != 0 && cfg.kind != DriveKind::Cloud {
             return false;
         }
-        if size > st.content_max_mb as u64 * 1024 * 1024 || size == 0 {
+        if size == 0 {
             return false;
         }
         let name = path.rsplit(['\\', '/']).next().unwrap_or("");
@@ -1600,7 +1614,7 @@ impl Engine {
         }
         let ext = String::from_utf8_lossy(ext_of(name.as_bytes())).to_string();
         if content::extract::is_content_ext(&ext) {
-            return true;
+            return !rule_skips(&st, size, &ext);
         }
         // 그림: 사진 원본보다 작은 것 — 깃털 캡처가 읽어 둔 글자는 판독을 꺼도, 작은 캡처라도 가져옴
         // (스스로 판독은 판독을 켰을 때, 아이콘 크기보다 큰 것만 — 작업 프로세스가 가림)
@@ -1619,6 +1633,15 @@ impl Engine {
     fn ocr_wanted(&self) -> bool {
         let st = self.settings.read();
         st.content_index && st.ocr
+    }
+
+    /// 문서 차례 — 아주 큰 문서(100MB 넘음)는 보통 문서를 다 읽은 뒤에 (판독보다는 앞)
+    fn doc_priority(flags: u16, mtime: u32, size: u64) -> u64 {
+        if size > BIG_DOC {
+            Self::ocr_priority(flags, mtime) + (1 << 29)
+        } else {
+            Self::priority(flags, mtime)
+        }
     }
 
     fn priority(flags: u16, mtime: u32) -> u64 {
@@ -1647,7 +1670,9 @@ impl Engine {
     fn enqueue_if_doc(&self, slot: &Slot, path: &str, e: &RawEntry, flags: u16) {
         if self.content_allowed(slot, path, e.size, flags) {
             // 저장이 끝나도록 잠깐 기다렸다 읽음
-            self.enqueue(path.to_string(), Self::priority(flags, e.mtime) + 365 * 86_400 * 40, 3);
+            // 새로 생기거나 바뀐 문서는 먼저 (아주 큰 문서는 그대로 맨 나중)
+            let pri = if e.size > BIG_DOC { Self::doc_priority(flags, e.mtime, e.size) } else { Self::priority(flags, e.mtime) + 365 * 86_400 * 40 };
+            self.enqueue(path.to_string(), pri, 3);
         }
     }
 
@@ -1670,7 +1695,7 @@ impl Engine {
         }
         for (p, size, f, mt) in items {
             if self.content_allowed(slot, &p, size, f) {
-                self.enqueue(p, Self::priority(f, mt), 2);
+                self.enqueue(p, Self::doc_priority(f, mt, size), 2);
             }
         }
     }
@@ -1732,6 +1757,10 @@ impl Engine {
                 let p = g.path_of(i);
                 let size = g.size[i as usize];
                 let mt = g.mtime[i as usize];
+                // 크기·프로그램 파일 설정으로 이제 읽지 않는 문서는 내용 DB에서 뺌 (아래에서 지움)
+                if content::extract::is_content_ext(&ext) && known.contains_key(&p) && rule_skips(&self.settings.read(), size, &ext) {
+                    continue;
+                }
                 if self.content_allowed(slot, &p, size, f) {
                     match known.get(&p) {
                         Some((s, t, _, sr)) if *s == size && *t == mt => {
@@ -1740,7 +1769,7 @@ impl Engine {
                                 ocr_todo.push((p.clone(), Self::ocr_priority(f, mt)));
                             }
                         }
-                        _ => todo.push((p.clone(), Self::priority(f, mt))),
+                        _ => todo.push((p.clone(), Self::doc_priority(f, mt, size))),
                     }
                 }
                 present.insert(p);
@@ -1854,7 +1883,10 @@ impl Engine {
         if e.flags & fl::DIR != 0 {
             return;
         }
-        let max = self.settings.read().content_max_mb as u64 * 1024 * 1024;
+        let max = {
+            let st = self.settings.read();
+            if st.content_no_max { u64::MAX } else { st.content_max_mb as u64 * 1024 * 1024 }
+        };
         let mut job = Job::Text;
         let mut existed = false;
         {
@@ -2517,6 +2549,28 @@ mod tests {
         assert_eq!(parent_of("/home/x").as_deref(), Some("/home"));
         assert_eq!(parent_of("/home").as_deref(), Some("/"));
         assert!(same_path("C:\\Users\\", "c:\\users") || !cfg!(windows));
+    }
+
+    #[test]
+    fn content_rules() {
+        let mut st = Settings::default();
+        // 기본: 크기 제한 없음, 작은 문서도 읽음, 프로그램 파일은 안 읽음
+        assert!(!rule_skips(&st, 5 << 30, "pdf"));
+        assert!(!rule_skips(&st, 1, "hwp"));
+        assert!(rule_skips(&st, 2048, "json") && rule_skips(&st, 2048, "LOG"));
+        assert!(!rule_skips(&st, 2048, "txt") && !rule_skips(&st, 2048, "csv"));
+        st.content_code = true;
+        assert!(!rule_skips(&st, 2048, "json"));
+        st.content_no_max = false;
+        st.content_max_mb = 100;
+        assert!(rule_skips(&st, 101 << 20, "pdf") && !rule_skips(&st, 99 << 20, "pdf"));
+        st.content_min_kb = 10;
+        assert!(rule_skips(&st, 9 * 1024, "hwp") && !rule_skips(&st, 10 * 1024, "hwp"));
+        // 아주 큰 문서는 보통 문서보다 뒤, 판독보다는 앞
+        let t = 1_790_000_000u32;
+        let big = Engine::doc_priority(0, t, 200 << 20);
+        assert!(big < Engine::priority(0, 1_100_000_000) && big > Engine::ocr_priority(fl::USERDOC, t));
+        assert_eq!(Engine::doc_priority(0, t, 1 << 20), Engine::priority(0, t));
     }
 
     #[test]

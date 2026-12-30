@@ -22,6 +22,16 @@ pub const DOC_EXTS: &[&str] = &[
     "odt", "ods", "odp", "pdf", "html", "htm", "rtf",
 ];
 
+/// 프로그램 파일 (코드·설정·로그) — 설정에서 켤 때만 내용 색인 (끄면 이름으로만 찾음)
+pub const CODE_EXTS: &[&str] = &[
+    "log", "json", "xml", "ini", "cfg", "conf", "yaml", "yml", "toml", "py", "js", "ts", "tsx", "jsx", "java", "kt", "c", "h", "cpp",
+    "hpp", "cc", "cs", "go", "rs", "rb", "php", "swift", "sql", "sh", "bat", "cmd", "ps1", "css", "scss", "vb", "r", "m", "properties",
+];
+
+pub fn is_code_ext(ext: &str) -> bool {
+    CODE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
 pub fn is_content_ext(ext: &str) -> bool {
     let e = ext.to_ascii_lowercase();
     DOC_EXTS.contains(&e.as_str()) || TEXT_EXTS.contains(&e.as_str())

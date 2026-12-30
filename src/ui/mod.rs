@@ -156,6 +156,8 @@ pub struct App {
     live_seq: u64,
     /// 사용자가 멈춤 — 검색어·조건을 바꾸기 전까지 저절로 다시 찾지 않음
     halted: bool,
+    /// 설정에서 읽을 문서 조건을 끌어 바꾸는 중 — 손을 떼면 한 번 맞춰 봄
+    rescan_pending: bool,
     /// 이번 화면 시각, 찾기 시작한 시각 (멈춤 단추는 잠시 넘게 걸릴 때만)
     frame_t: f64,
     busy_since: Option<f64>,
@@ -247,6 +249,7 @@ impl App {
             halted: false,
             frame_t: 0.0,
             busy_since: None,
+            rescan_pending: false,
             scroll_off: 0.0,
             view_h: 400.0,
             want_scroll: None,
@@ -2461,13 +2464,52 @@ impl App {
                     self.eng.rescan_all();
                 }
             }
-            let mut mb = self.eng.settings.read().content_max_mb;
+            // 읽을 문서 고르기: 크기 제한 · 작은 문서 · 프로그램 파일 (바꾸면 바로 맞춰 봄 — 새로 읽거나 내용 DB에서 뺌)
+            let (mut no_max, mut mb, mut min_kb, mut code) = {
+                let st = self.eng.settings.read();
+                (st.content_no_max, st.content_max_mb, st.content_min_kb, st.content_code)
+            };
+            let mut changed = false;
+            if toggle_row(ui, &p, "큰 문서도 크기 제한 없이 모두 읽기", &mut no_max) {
+                self.eng.update_settings(|s| s.content_no_max = no_max);
+                changed = true;
+            }
+            if no_max {
+                ui.label(egui::RichText::new("100MB가 넘는 아주 큰 문서는 다른 문서를 다 읽은 뒤에 읽음 · 문서마다 앞쪽 200만 자까지 찾을 수 있음").font(theme::body(12.0)).color(p.text3));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("이보다 큰 문서는 건너뜀").font(theme::body(13.0)).color(p.text2));
+                    if ui.add(egui::DragValue::new(&mut mb).range(5..=10_000).suffix(" MB")).changed() {
+                        self.eng.update_settings(|s| s.content_max_mb = mb);
+                        changed = true;
+                    }
+                });
+            }
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("이보다 큰 문서는 건너뜀").font(theme::body(13.0)).color(p.text2));
-                if ui.add(egui::DragValue::new(&mut mb).range(5..=1000).suffix(" MB")).changed() {
-                    self.eng.update_settings(|s| s.content_max_mb = mb);
+                ui.label(egui::RichText::new("이보다 작은 문서는 건너뜀").font(theme::body(13.0)).color(p.text2));
+                let dv = egui::DragValue::new(&mut min_kb).range(0..=10_240).speed(1.0).custom_formatter(|v, _| if v <= 0.0 { "끔".to_string() } else { format!("{v:.0} KB") });
+                if ui.add(dv).changed() {
+                    self.eng.update_settings(|s| s.content_min_kb = min_kb);
+                    changed = true;
                 }
             });
+            ui.label(egui::RichText::new("한 장짜리 공문·메모·연락처처럼 작은 문서에 찾을 내용이 많고 읽는 데 시간이 거의 들지 않아 보통은 끔").font(theme::body(12.0)).color(p.text3));
+            ui.add_space(4.0);
+            if toggle_row(ui, &p, "프로그램 파일(코드·설정·로그)도 읽기", &mut code) {
+                self.eng.update_settings(|s| s.content_code = code);
+                changed = true;
+            }
+            ui.label(egui::RichText::new("끄면 .log·.json·.xml·.ini·.py 같은 파일은 이름으로만 찾음 — 문서 검색 결과에 프로그램 파일이 섞이지 않음").font(theme::body(12.0)).color(p.text3));
+            if changed && !ui.ctx().egui_is_using_pointer() {
+                self.eng.rescan_content();
+            } else if changed {
+                self.rescan_pending = true;
+            }
+            if self.rescan_pending && !ui.ctx().egui_is_using_pointer() {
+                self.rescan_pending = false;
+                self.eng.rescan_content();
+            }
             ui.add_space(6.0);
             // 진행: 막대 + 마친/전체·진행률 + 속도·남은 시간 + 상태별 개수 (판독 일감은 아래 '그림·스캔' 줄에 따로)
             let pr = self.eng.content_progress();
